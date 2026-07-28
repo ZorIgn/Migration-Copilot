@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from semigrate.models import (
@@ -38,6 +39,14 @@ def _table_part(value: str) -> str:
     return value.rpartition(".")[2] or value
 
 
+def _timezone_policy_supported(source_timezone: str, target_timezone: str) -> bool:
+    return source_timezone.upper() in {"UTC", "ETC/UTC", "GMT"} and target_timezone.upper() in {
+        "UTC",
+        "ETC/UTC",
+        "GMT",
+    }
+
+
 def _column(source: str, alias: str = "s") -> str:
     return f"{quote_identifier(alias)}.{quote_identifier(source)}"
 
@@ -59,6 +68,15 @@ def _safe_pg_type(data_type: str) -> str:
     return normalized
 
 
+def _csv_null_value(plan: MigrationPlan, column: str) -> str:
+    expression = column
+    configured = plan.source_options.get("null_tokens", ["NULL", r"\N"])
+    tokens = {"", *(str(token) for token in configured)}
+    for token in sorted(tokens):
+        expression = f"NULLIF({expression}, {sql_literal(token)})"
+    return expression
+
+
 def _source_value(
     plan: MigrationPlan,
     entity: EntityMap,
@@ -70,46 +88,55 @@ def _source_value(
     column = _column(source)
     if plan.source_kind != "csv":
         return column
+    column = _csv_null_value(plan, column)
     source_type = _safe_pg_type(cast_type or entity.source_column_types.get(source, "text"))
     base = re.sub(r"\([^)]*\)", "", source_type).removesuffix("[]").strip()
     if base in {"text", "varchar", "character varying", "char", "character"}:
         return column
-    cast = f"CAST(NULLIF({column}, '') AS {source_type})"
+    cast = f"CAST({column} AS {source_type})"
     if not safe_csv:
         return cast
     valid = f"pg_input_is_valid(NULLIF({column}, ''), {sql_literal(source_type)})"
     return f"(CASE WHEN {column} IS NULL OR {valid} THEN {cast} ELSE NULL END)"
 
 
-def _csv_mapping_validity(entity: EntityMap, mapping_index: int) -> str:
+def _csv_mapping_validity(plan: MigrationPlan, entity: EntityMap, mapping_index: int) -> str:
     mapping = entity.mappings[mapping_index]
     transform: Any = mapping.transform
     if mapping.error_policy is not ErrorPolicy.QUARANTINE:
         return "TRUE"
     predicates: list[str] = []
     for source in _transform_sources(transform):
-        column = _column(source)
+        column = _csv_null_value(plan, _column(source))
         if mapping.null_policy is NullPolicy.ERROR:
-            predicates.append(f"{column} IS NOT NULL AND {column} <> ''")
+            predicates.append(f"{column} IS NOT NULL")
         source_type = entity.source_column_types.get(source, "text")
         candidate_type = transform.target_type if transform.kind == "cast" else source_type
         safe_type = _safe_pg_type(candidate_type)
         base = re.sub(r"\([^)]*\)", "", safe_type).removesuffix("[]").strip()
         if base not in {"text", "varchar", "character varying", "char", "character"}:
             predicates.append(
-                f"({column} IS NULL OR {column} = '' OR "
-                f"pg_input_is_valid({column}, {sql_literal(safe_type)}))"
+                f"({column} IS NULL OR pg_input_is_valid({column}, {sql_literal(safe_type)}))"
             )
     if transform.kind == "enum_map":
         allowed = ", ".join(sql_literal(value) for value in sorted(transform.values))
-        predicates.append(f"({_column(transform.source)} IN ({allowed}))")
+        value = _csv_null_value(plan, _column(transform.source))
+        predicates.append(f"({value} IN ({allowed}))")
     if transform.kind == "split_regex":
-        predicates.append(f"({_column(transform.source)} ~ {sql_literal(transform.pattern)})")
+        value = _csv_null_value(plan, _column(transform.source))
+        predicates.append(f"({value} ~ {sql_literal(transform.pattern)})")
     return " AND ".join(f"({item})" for item in predicates) if predicates else "TRUE"
 
 
 def _round_expression(value: str, factor: str, scale: int, rounding: str) -> str:
-    scaled = f"(({value}) * ({factor})::numeric)"
+    try:
+        parsed_factor = Decimal(factor)
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid numeric scale factor: {factor}") from exc
+    if not parsed_factor.is_finite():
+        raise ValueError("Scale factor must be finite")
+    canonical_factor = format(parsed_factor, "f")
+    scaled = f"(({value}) * ({canonical_factor})::numeric)"
     if rounding == "HALF_UP":
         return f"round({scaled}, {scale})"
     if rounding == "DOWN":
@@ -192,6 +219,13 @@ def _transform_expression(plan: MigrationPlan, entity: EntityMap, mapping_index:
         )
         expression = f"(CASE {branches} ELSE {sql_literal(transform.else_value)} END)"
     elif kind == "parse_datetime_timezone":
+        if not _timezone_policy_supported(
+            transform.source_timezone,
+            transform.target_timezone,
+        ):
+            raise ValueError(
+                "DST_POLICY_UNRESOLVED: v0.2 only compiles UTC/GMT timezone transforms"
+            )
         expression = (
             f"(to_timestamp({_column(transform.source)}, {sql_literal(transform.source_format)}) "
             f"AT TIME ZONE {sql_literal(transform.source_timezone)})"
@@ -220,7 +254,10 @@ def _transform_expression(plan: MigrationPlan, entity: EntityMap, mapping_index:
     else:  # pragma: no cover
         raise ValueError(f"Unsupported transform {kind}")
 
-    if mapping.null_policy is NullPolicy.DEFAULT:
+    if mapping.null_policy is NullPolicy.DEFAULT and transform.kind not in {
+        "constant",
+        "case_when",
+    }:
         raise ValueError(
             f"{mapping.id}: null_policy=default requires an explicit constant/case transform"
         )
@@ -235,7 +272,7 @@ def _transform_sources(transform: Any) -> list[str]:
     return []
 
 
-def _lookup_joins(entity: EntityMap) -> str:
+def _lookup_joins(plan: MigrationPlan, entity: EntityMap) -> str:
     joins: list[str] = []
     lookup_by_name = {lookup.name: lookup for lookup in entity.lookups}
     for mapping in entity.mappings:
@@ -245,10 +282,17 @@ def _lookup_joins(entity: EntityMap) -> str:
         lookup = lookup_by_name.get(transform.lookup_name)
         if lookup is None:
             raise ValueError(f"Missing lookup declaration {transform.lookup_name}")
-        lookup_table = _table_part(lookup.location)
+        if lookup.kind == "csv":
+            raise ValueError(
+                f"{lookup.name}: lookup CSV loading is not supported in v1; "
+                "use a versioned source-table lookup"
+            )
+        location_schema, separator, location_table = lookup.location.rpartition(".")
+        lookup_schema = location_schema if separator else plan.source_schema
+        lookup_table = location_table if separator else lookup.location
         joins.append(
             "LEFT JOIN "
-            f"{qualified_name('semigrate_lookup', lookup_table)} "
+            f"{qualified_name(lookup_schema, lookup_table)} "
             f"AS {quote_identifier('l_' + transform.lookup_name)} ON "
             f"{_column(transform.source)} = "
             f"{quote_identifier('l_' + transform.lookup_name)}."
@@ -305,9 +349,52 @@ def _compile_preflight(plan: MigrationPlan) -> str:
                     "$semigrate$;",
                 ]
             )
+        lookup_by_name = {lookup.name: lookup for lookup in entity.lookups}
         for mapping in entity.mappings:
             transform: Any = mapping.transform
             source_table = qualified_name(plan.source_schema, _table_part(entity.source_table))
+            if transform.kind == "lookup":
+                lookup = lookup_by_name[transform.lookup_name]
+                if lookup.kind == "csv":
+                    raise ValueError(
+                        f"{lookup.name}: lookup CSV loading is not supported in v1"
+                    )
+                location_schema, separator, location_table = lookup.location.rpartition(".")
+                lookup_schema = location_schema if separator else plan.source_schema
+                lookup_table = location_table if separator else lookup.location
+                lookup_relation = qualified_name(lookup_schema, lookup_table)
+                lookup_alias = quote_identifier("l_" + transform.lookup_name)
+                lookup_key = quote_identifier(transform.lookup_key)
+                statements.extend(
+                    [
+                        "DO $semigrate$",
+                        "BEGIN",
+                        f"  IF EXISTS (SELECT 1 FROM {lookup_relation} "
+                        f"WHERE {lookup_key} IS NOT NULL "
+                        f"GROUP BY {lookup_key} HAVING count(*) > 1) THEN",
+                        f"    RAISE EXCEPTION 'Lookup key is not unique for {mapping.id}';",
+                        "  END IF;",
+                        "END",
+                        "$semigrate$;",
+                    ]
+                )
+                if transform.missing == "error":
+                    statements.extend(
+                        [
+                            "DO $semigrate$",
+                            "BEGIN",
+                            f"  IF EXISTS (SELECT 1 FROM {source_table} AS {quote_identifier('s')} "
+                            f"LEFT JOIN {lookup_relation} AS {lookup_alias} ON "
+                            f"{_column(transform.source)} = {lookup_alias}.{lookup_key} "
+                            f"WHERE {_column(transform.source)} IS NOT NULL "
+                            f"AND {lookup_alias}.{lookup_key} IS NULL) THEN",
+                            "    RAISE EXCEPTION "
+                            f"'Lookup coverage is incomplete for {mapping.id}';",
+                            "  END IF;",
+                            "END",
+                            "$semigrate$;",
+                        ]
+                    )
             if transform.kind == "enum_map" and transform.else_behavior == "error":
                 allowed = ", ".join(sql_literal(value) for value in sorted(transform.values))
                 statements.extend(
@@ -395,7 +482,7 @@ def _compile_migration(plan: MigrationPlan) -> str:
         source_table = qualified_name(plan.source_schema, _table_part(entity.source_table))
         target_table = qualified_name(plan.target_schema, _table_part(entity.target_table))
         validities = [
-            _csv_mapping_validity(entity, index)
+            _csv_mapping_validity(plan, entity, index)
             for index, mapping in enumerate(entity.mappings)
             if mapping.error_policy is ErrorPolicy.QUARANTINE
         ]
@@ -405,7 +492,7 @@ def _compile_migration(plan: MigrationPlan) -> str:
             for index, mapping in enumerate(entity.mappings):
                 if mapping.error_policy is not ErrorPolicy.QUARANTINE:
                     continue
-                valid = _csv_mapping_validity(entity, index)
+                valid = _csv_mapping_validity(plan, entity, index)
                 reason_pairs.append(
                     f"{sql_literal(mapping.id)}, CASE WHEN NOT ({valid}) THEN 'invalid_or_null' END"
                 )
@@ -424,7 +511,7 @@ def _compile_migration(plan: MigrationPlan) -> str:
             "  " + ",\n  ".join(expressions),
             f"FROM {source_table} AS {quote_identifier('s')}",
         ]
-        joins = _lookup_joins(entity)
+        joins = _lookup_joins(plan, entity)
         if joins:
             statement.append(joins)
         if plan.source_kind == "csv":
@@ -436,7 +523,10 @@ def _compile_migration(plan: MigrationPlan) -> str:
                 for column in target_columns
                 if column.strip('"') not in entity.conflict_columns
             ]
-            statement.append(f"ON CONFLICT ({conflicts}) DO UPDATE SET " + ", ".join(updates))
+            if updates:
+                statement.append(f"ON CONFLICT ({conflicts}) DO UPDATE SET " + ", ".join(updates))
+            else:
+                statement.append(f"ON CONFLICT ({conflicts}) DO NOTHING")
         statements.append("\n".join(statement) + ";")
     return "\n\n".join(statements) + "\n"
 
@@ -478,14 +568,11 @@ def _validation_query(plan: MigrationPlan, entity: EntityMap, validation: Valida
             plan.target_schema, _table_part(validation.referred_table or "")
         )
         non_null = " AND ".join(
-            f"child.{quote_identifier(column)} IS NOT NULL"
-            for column in validation.columns
+            f"child.{quote_identifier(column)} IS NOT NULL" for column in validation.columns
         )
         equality = " AND ".join(
             f"parent.{quote_identifier(parent)} = child.{quote_identifier(child)}"
-            for child, parent in zip(
-                validation.columns, validation.referred_columns, strict=True
-            )
+            for child, parent in zip(validation.columns, validation.referred_columns, strict=True)
         )
         return (
             f"SELECT {label} AS validation_id, count(*)::bigint AS violations "
@@ -516,7 +603,7 @@ def _validation_query(plan: MigrationPlan, entity: EntityMap, validation: Valida
             f"CASE WHEN abs(coalesce(source_value,0) - coalesce(target_value,0)) <= {tolerance} "
             "THEN 0 ELSE 1 END::bigint AS violations FROM metrics"
         )
-    if validation.kind in {"predicate", "row_compare"}:
+    if validation.kind == "predicate":
         if not validation.expression:
             raise ValueError(f"{validation.id} requires expression")
         expression = validate_scalar_expression(
@@ -538,22 +625,59 @@ def _validation_query(plan: MigrationPlan, entity: EntityMap, validation: Valida
             f"SELECT {label} AS validation_id, count(*)::bigint AS violations "
             f"FROM {target_table} WHERE NOT ({expression})"
         )
-    return f"SELECT {label} AS validation_id, 0::bigint AS violations"
+    raise ValueError(f"Unsupported validation kind: {validation.kind}")
+
+
+def _validation_insert(query: str, *, required: bool) -> str:
+    required_sql = "TRUE" if required else "FALSE"
+    return (
+        "INSERT INTO __semigrate_validation_results "
+        "(validation_id, violations, required)\n"
+        f"SELECT validation_id, violations, {required_sql}\n"
+        f"FROM ({query}) AS validation_result;"
+    )
 
 
 def _compile_validation(plan: MigrationPlan) -> str:
-    statements = ["-- Every query must return zero violations."]
+    statements = [
+        "-- Required validation failures abort the open migration transaction.",
+        "CREATE TEMP TABLE __semigrate_validation_results ("
+        "validation_id text PRIMARY KEY, violations bigint NOT NULL, required boolean NOT NULL"
+        ") ON COMMIT DROP;",
+    ]
     for entity in plan.entity_maps:
         for validation in entity.validations:
-            statements.append(_validation_query(plan, entity, validation) + ";")
+            statements.append(
+                _validation_insert(
+                    _validation_query(plan, entity, validation),
+                    required=validation.required,
+                )
+            )
     if plan.source_kind == "csv":
         quarantine = qualified_name(plan.source_schema, "__semigrate_quarantine")
         statements.append(
-            "SELECT 'csv_reject_threshold' AS validation_id, "
-            f"greatest(count(*) - {plan.allowed_reject_count}, 0)::bigint AS violations "
-            f"FROM {quarantine};"
+            _validation_insert(
+                "SELECT 'csv_reject_threshold' AS validation_id, "
+                f"greatest(count(*) - {plan.allowed_reject_count}, 0)::bigint AS violations "
+                f"FROM {quarantine}",
+                required=True,
+            )
         )
-    statements.append("COMMIT;")
+    statements.extend(
+        [
+            "SELECT validation_id, violations, required "
+            "FROM __semigrate_validation_results ORDER BY validation_id;",
+            "DO $semigrate$",
+            "BEGIN",
+            "  IF EXISTS (SELECT 1 FROM __semigrate_validation_results "
+            "WHERE required AND violations > 0) THEN",
+            "    RAISE EXCEPTION 'Required semigrate validation failed';",
+            "  END IF;",
+            "END",
+            "$semigrate$;",
+            "COMMIT;",
+        ]
+    )
     return "\n\n".join(statements) + "\n"
 
 
@@ -576,7 +700,7 @@ def _compile_rollback(plan: MigrationPlan) -> tuple[str | None, str | None]:
         identity_mappings = [
             mapping
             for mapping in entity.mappings
-            if mapping.target in entity.row_identity and mapping.transform.kind != "ignore"
+            if mapping.target in entity.target_identity and mapping.transform.kind != "ignore"
         ]
         if not identity_mappings:
             return (

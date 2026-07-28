@@ -126,12 +126,14 @@ class SchemaIR(StrictModel):
     tables: list[TableIR] = Field(default_factory=list)
     enums: list[EnumIR] = Field(default_factory=list)
     blocked_objects: list[BlockedObject] = Field(default_factory=list)
+    inspection_warnings: list[str] = Field(default_factory=list)
     input_fingerprint: str | None = None
     source_options: dict[str, Any] = Field(default_factory=dict)
 
     def canonical_payload(self) -> dict[str, Any]:
         payload = self.model_dump(mode="json", exclude_none=True)
         payload.pop("input_fingerprint", None)
+        payload.pop("inspection_warnings", None)
         payload["tables"] = sorted(
             payload["tables"], key=lambda item: (item["schema_name"], item["name"])
         )
@@ -267,7 +269,7 @@ class LookupTransform(StrictModel):
     lookup_name: str
     lookup_key: str
     lookup_value: str
-    lookup_fingerprint: str
+    lookup_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     missing: Literal["error", "quarantine", "null"] = "error"
 
 
@@ -323,7 +325,11 @@ class ApprovalRecord(StrictModel):
 
 
 class MappingSpec(StrictModel):
-    id: str
+    id: str = Field(
+        min_length=1,
+        max_length=120,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+    )
     target: str
     target_type: str | None = None
     transform: TransformSpec
@@ -333,6 +339,15 @@ class MappingSpec(StrictModel):
     evidence: list[str] = Field(default_factory=list)
     issue_codes: list[str] = Field(default_factory=list)
     approval: ApprovalRecord = Field(default_factory=ApprovalRecord)
+
+    @model_validator(mode="after")
+    def validate_null_policy(self) -> MappingSpec:
+        if self.null_policy is NullPolicy.DEFAULT and self.transform.kind not in {
+            "constant",
+            "case_when",
+        }:
+            raise ValueError("null_policy=default requires a constant or case_when transform")
+        return self
 
     def approval_payload(self, context: dict[str, Any]) -> dict[str, Any]:
         payload = self.model_dump(mode="json", exclude={"approval"})
@@ -349,7 +364,6 @@ class ValidationSpec(StrictModel):
         "foreign_key",
         "enum_coverage",
         "aggregate_compare",
-        "row_compare",
         "predicate",
     ]
     target: str
@@ -362,6 +376,7 @@ class ValidationSpec(StrictModel):
     absolute_tolerance: float = 0
     relative_tolerance: float = 0
     required: bool = True
+    mapping_ids: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_shape(self) -> ValidationSpec:
@@ -370,8 +385,7 @@ class ValidationSpec(StrictModel):
         if self.kind == "foreign_key":
             if not self.columns or not self.referred_table or not self.referred_columns:
                 raise ValueError(
-                    "foreign_key validation requires columns, referred_table, "
-                    "and referred_columns"
+                    "foreign_key validation requires columns, referred_table, and referred_columns"
                 )
             if len(self.columns) != len(self.referred_columns):
                 raise ValueError("foreign_key column counts must match")
@@ -388,11 +402,15 @@ class ValidationSpec(StrictModel):
 
 
 class LookupSource(StrictModel):
-    name: str
+    name: str = Field(
+        min_length=1,
+        max_length=120,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+    )
     kind: Literal["source_table", "csv"]
-    location: str
-    fingerprint: str
-    key_columns: list[str]
+    location: str = Field(min_length=1, max_length=300)
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    key_columns: list[str] = Field(min_length=1)
 
 
 class EntityMap(StrictModel):
@@ -400,6 +418,7 @@ class EntityMap(StrictModel):
     source_table: str
     target_table: str
     row_identity: list[str]
+    target_identity: list[str] = Field(default_factory=list)
     source_columns: list[str] = Field(default_factory=list)
     source_column_types: dict[str, str] = Field(default_factory=dict)
     write_policy: WritePolicy = WritePolicy.INSERT_ONLY
@@ -413,6 +432,31 @@ class EntityMap(StrictModel):
     def validate_write_policy(self) -> EntityMap:
         if self.write_policy is WritePolicy.UPSERT and not self.conflict_columns:
             raise ValueError("upsert entity maps require conflict_columns")
+        lookup_by_name = {lookup.name: lookup for lookup in self.lookups}
+        if len(lookup_by_name) != len(self.lookups):
+            raise ValueError("lookup names must be unique within an entity map")
+        lookup_join_signatures: dict[str, tuple[str, str]] = {}
+        for mapping in self.mappings:
+            if mapping.transform.kind != "lookup":
+                continue
+            transform = mapping.transform
+            lookup = lookup_by_name.get(transform.lookup_name)
+            if lookup is None:
+                raise ValueError(
+                    f"{mapping.id}: lookup declaration {transform.lookup_name!r} is missing"
+                )
+            if transform.lookup_fingerprint != lookup.fingerprint:
+                raise ValueError(f"{mapping.id}: lookup fingerprint does not match its declaration")
+            if transform.lookup_key not in lookup.key_columns:
+                raise ValueError(
+                    f"{mapping.id}: lookup key {transform.lookup_key!r} is not declared unique"
+                )
+            signature = (transform.source, transform.lookup_key)
+            previous = lookup_join_signatures.setdefault(transform.lookup_name, signature)
+            if previous != signature:
+                raise ValueError(
+                    f"{mapping.id}: one lookup alias cannot use multiple join conditions"
+                )
         return self
 
 
@@ -425,10 +469,14 @@ class RiskIssue(StrictModel):
 
 
 class PlanMetadata(StrictModel):
-    id: str
-    name: str
+    id: str = Field(
+        min_length=1,
+        max_length=80,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+    )
+    name: str = Field(min_length=1, max_length=160)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    compiler_version: str = "0.1.0"
+    compiler_version: str = "0.2.0"
 
 
 class MigrationPlan(StrictModel):
@@ -436,6 +484,10 @@ class MigrationPlan(StrictModel):
     kind: Literal["MigrationPlan"] = "MigrationPlan"
     metadata: PlanMetadata
     source_fingerprint: str
+    source_input_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+    )
     target_fingerprint: str
     source_kind: Literal["postgresql", "ddl", "csv"]
     target_postgres_major: Literal[16, 17, 18]
@@ -449,10 +501,17 @@ class MigrationPlan(StrictModel):
     entity_maps: list[EntityMap]
     risks: list[RiskIssue] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def validate_source_binding(self) -> MigrationPlan:
+        if self.source_kind == "csv" and self.source_input_sha256 is None:
+            raise ValueError("CSV plans must bind source_input_sha256")
+        return self
+
     @property
     def approval_context(self) -> dict[str, Any]:
         return {
             "source_fingerprint": self.source_fingerprint,
+            "source_input_sha256": self.source_input_sha256,
             "target_fingerprint": self.target_fingerprint,
             "profile_fingerprint": self.profile_fingerprint,
             "compiler_version": self.metadata.compiler_version,
@@ -491,6 +550,7 @@ class DataSnapshotManifest(StrictModel):
 class RunManifest(StrictModel):
     run_id: str
     plan_fingerprint: str
+    source_input_sha256: str | None = None
     compiler_version: str
     target_postgres_major: int
     status: Literal["created", "compiled", "passed", "failed"]
@@ -512,6 +572,7 @@ class BundleManifest(StrictModel):
     bundle_version: Literal["semigrate.bundle/v1"] = "semigrate.bundle/v1"
     plan_id: str
     plan_fingerprint: str
+    source_input_sha256: str | None = None
     compiler_version: str
     target_postgres_major: int
     coverage: Literal["sample", "full", "schema_only"]

@@ -15,6 +15,7 @@ from semigrate.models import (
     ApprovalStatus,
     CastTransform,
     CopyTransform,
+    DatasetProfile,
     EntityMap,
     ErrorPolicy,
     MappingSpec,
@@ -99,13 +100,38 @@ def propose_plan(
     plan_id: str,
     name: str | None = None,
     target_postgres_major: int | None = None,
+    profile: DatasetProfile | None = None,
 ) -> MigrationPlan:
     entity_maps: list[EntityMap] = []
     risks: list[RiskIssue] = []
     target_major = target_postgres_major or target.postgres_major or 17
+    if profile is not None and profile.source_fingerprint != source.fingerprint:
+        raise ValueError("Profile fingerprint does not match the source SchemaIR")
+    profile_by_column = (
+        {column.name: column for column in profile.columns} if profile is not None else {}
+    )
     if target_major not in {16, 17, 18}:
         raise ValueError("Target PostgreSQL major must be 16, 17, or 18")
     target_major = cast(Literal[16, 17, 18], target_major)
+
+    source_schemas = {table.schema_name for table in source.tables}
+    target_schemas = {table.schema_name for table in target.tables}
+    if len(source_schemas) > 1:
+        risks.append(
+            RiskIssue(
+                code="MULTI_SOURCE_SCHEMA_UNSUPPORTED",
+                level=RiskLevel.BLOCKED,
+                message="v0.2 requires one selected source schema per plan.",
+            )
+        )
+    if len(target_schemas) > 1:
+        risks.append(
+            RiskIssue(
+                code="MULTI_TARGET_SCHEMA_UNSUPPORTED",
+                level=RiskLevel.BLOCKED,
+                message="v0.2 requires one selected target schema per plan.",
+            )
+        )
 
     for blocked in [*source.blocked_objects, *target.blocked_objects]:
         risks.append(
@@ -134,6 +160,20 @@ def propose_plan(
                 )
             )
             continue
+        table_score = name_similarity(source_table.name, target_table.name)
+        if len(source.tables) > 1 and table_score < 0.35:
+            risks.append(
+                RiskIssue(
+                    code="TARGET_TABLE_AMBIGUOUS",
+                    level=RiskLevel.BLOCKED,
+                    message=(
+                        f"No credible primary source table for "
+                        f"{target_table.schema_name}.{target_table.name}; "
+                        f"best deterministic score was {table_score:.3f}."
+                    ),
+                )
+            )
+            continue
         entity_id = f"{source_table.name}_to_{target_table.name}"
         mappings: list[MappingSpec] = []
         validations: list[ValidationSpec] = [
@@ -144,7 +184,7 @@ def propose_plan(
             )
         ]
         for target_column in target_table.columns:
-            if target_column.generated:
+            if target_column.generated or target_column.identity:
                 continue
             scored = sorted(
                 (
@@ -181,6 +221,20 @@ def propose_plan(
                 f"{type_score(source_column.data_type, target_column.data_type):.3f}",
                 f"candidate_score={best_score:.3f}",
             ]
+            column_profile = profile_by_column.get(source_column.name)
+            if column_profile is not None and profile is not None:
+                null_rate = (
+                    column_profile.null_count / column_profile.row_count
+                    if column_profile.row_count
+                    else 0
+                )
+                evidence.extend(
+                    [
+                        f"profile_coverage={profile.coverage}",
+                        f"profile_null_rate={null_rate:.6f}",
+                        f"profile_distinct={column_profile.distinct_count}",
+                    ]
+                )
             issue_codes: list[str] = []
             if (
                 "cent" in target_column.name.lower()
@@ -203,6 +257,7 @@ def propose_plan(
                         columns=[target_column.name],
                         aggregate="sum",
                         source_expression=f"{source_ref} * 100",
+                        mapping_ids=[_mapping_id(entity_id, target_column.name)],
                     )
                 )
             elif (
@@ -259,6 +314,7 @@ def propose_plan(
                 source_table=f"{source_table.schema_name}.{source_table.name}",
                 target_table=f"{target_table.schema_name}.{target_table.name}",
                 row_identity=row_identity,
+                target_identity=target_table.identity_columns,
                 source_columns=[column.name for column in source_table.columns],
                 source_column_types={
                     column.name: column.data_type for column in source_table.columns
@@ -271,12 +327,14 @@ def propose_plan(
     return MigrationPlan(
         metadata=PlanMetadata(id=plan_id, name=name or plan_id),
         source_fingerprint=source.fingerprint,
+        source_input_sha256=source.input_fingerprint,
         target_fingerprint=target.fingerprint,
         source_kind=source.source_kind,
         target_postgres_major=target_major,
         source_schema=source.tables[0].schema_name if source.tables else "legacy",
         target_schema=target.tables[0].schema_name if target.tables else "public",
-        coverage="schema_only",
+        profile_fingerprint=profile.fingerprint if profile is not None else None,
+        coverage=profile.coverage if profile is not None else "schema_only",
         source_options=source.source_options,
         entity_maps=entity_maps,
         risks=risks,

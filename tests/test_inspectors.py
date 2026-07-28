@@ -47,10 +47,7 @@ def test_ddl_blocks_alter_table_instead_of_ignoring_it(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     schema = inspect_ddl(ddl, postgres_major=17)
-    assert any(
-        item.reason_code == "DDL_ALTER_TABLE_UNSUPPORTED"
-        for item in schema.blocked_objects
-    )
+    assert any(item.reason_code == "DDL_ALTER_TABLE_UNSUPPORTED" for item in schema.blocked_objects)
 
 
 def test_csv_inspection_and_bounded_profile() -> None:

@@ -5,7 +5,8 @@ system. Run all SQL in one `psql` session with `ON_ERROR_STOP=1`.
 
 1. Run `semigrate verify <bundle>`.
 2. Verify the target server major and input fingerprint.
-3. For CSV mode, supply a file whose byte SHA-256 matches the manifest.
+3. For CSV mode, run `semigrate verify-input <plan> <csv>` and supply a file
+   whose byte SHA-256 matches the manifest.
 4. Execute `preflight.sql`.
 5. Execute `staging.sql` and `load-template.psql` when present.
 6. Execute `migration.sql`.

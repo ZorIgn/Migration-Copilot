@@ -11,8 +11,13 @@
 - Scalar expressions reject subqueries, DDL, DML, semicolons, undeclared columns,
   and volatile functions.
 - Review approvals become stale when their canonical mapping context changes.
-- Bundle verification checks every manifest file and rejects untracked files.
-- The review server binds to loopback and requires a random bearer token.
+- Bundle verification enforces a required artifact set, validates manifest
+  consistency, checks every named file, and rejects untracked files.
+- CSV plans bind the full input byte SHA-256; sandbox loading fails closed on drift.
+- Required validation failures raise before commit and the sandbox probes rollback
+  restoration against pre-migration target row counts.
+- The review server binds to a random loopback port and requires a random bearer
+token. It uses exact-origin CORS, no cookies, and a single-writer project lock.
 
 ## Non-guarantees
 

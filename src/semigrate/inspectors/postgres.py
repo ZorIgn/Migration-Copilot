@@ -5,6 +5,7 @@ from typing import Literal, cast
 from sqlalchemy import create_engine, inspect, text
 
 from semigrate.models import (
+    BlockedObject,
     ColumnIR,
     ConstraintIR,
     EnumIR,
@@ -16,9 +17,16 @@ from semigrate.models import (
 
 def inspect_postgresql(dsn: str, *, schemas: list[str] | None = None) -> SchemaIR:
     """Inspect PostgreSQL without ever opening a writable transaction."""
-    engine = create_engine(dsn, future=True, pool_pre_ping=True)
+    sqlalchemy_dsn = (
+        dsn.replace("postgresql://", "postgresql+psycopg://", 1)
+        if dsn.startswith("postgresql://")
+        else dsn
+    )
+    engine = create_engine(sqlalchemy_dsn, future=True, pool_pre_ping=True)
     tables: list[TableIR] = []
     enums: list[EnumIR] = []
+    blocked: list[BlockedObject] = []
+    warnings: list[str] = []
     with engine.connect() as connection:
         transaction = connection.begin()
         try:
@@ -29,8 +37,9 @@ def inspect_postgresql(dsn: str, *, schemas: list[str] | None = None) -> SchemaI
             settings = connection.execute(
                 text(
                     "SELECT current_database(), current_setting('server_version_num'), "
-                    "current_setting('server_encoding'), current_setting('lc_collate'), "
-                    "current_setting('lc_ctype'), current_setting('TimeZone')"
+                    "pg_encoding_to_char(encoding), datcollate, datctype, "
+                    "current_setting('TimeZone') FROM pg_database "
+                    "WHERE datname = current_database()"
                 )
             ).one()
             inspector = inspect(connection)
@@ -98,6 +107,25 @@ def inspect_postgresql(dsn: str, *, schemas: list[str] | None = None) -> SchemaI
                                 expression=check.get("sqltext"),
                             )
                         )
+                    for index in inspector.get_indexes(table_name, schema=schema_name):
+                        if index.get("duplicates_constraint"):
+                            continue
+                        constraints.append(
+                            ConstraintIR(
+                                name=index.get("name"),
+                                kind="unique" if index.get("unique") else "index",
+                                columns=[
+                                    name
+                                    for name in (index.get("column_names") or [])
+                                    if name is not None
+                                ],
+                                expression=(
+                                    str(index.get("expressions"))
+                                    if index.get("expressions")
+                                    else None
+                                ),
+                            )
+                        )
                     foreign_keys = [
                         ForeignKeyIR(
                             name=fk.get("name"),
@@ -123,6 +151,79 @@ def inspect_postgresql(dsn: str, *, schemas: list[str] | None = None) -> SchemaI
                             ),
                         )
                     )
+                unsupported_rows = connection.execute(
+                    text(
+                        """
+                        SELECT object_type, object_name, reason_code, detail FROM (
+                          SELECT 'partitioned_table' object_type,
+                            format('%I.%I', n.nspname, c.relname) object_name,
+                            'PG_PARTITION_UNSUPPORTED' reason_code,
+                            'Partitioned tables are outside the v1 support matrix.' detail
+                          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                          WHERE c.relkind='p' AND n.nspname=:schema
+                          UNION ALL
+                          SELECT CASE c.relkind WHEN 'm' THEN 'materialized_view' ELSE 'view' END,
+                            format('%I.%I', n.nspname, c.relname), 'PG_VIEW_UNSUPPORTED',
+                            'Views and materialized views are outside v1 scope.'
+                          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                          WHERE c.relkind IN ('v','m') AND n.nspname=:schema
+                          UNION ALL
+                          SELECT CASE p.prokind WHEN 'p' THEN 'procedure' ELSE 'function' END,
+                            format('%I.%I', n.nspname, p.proname), 'PG_ROUTINE_UNSUPPORTED',
+                            'Functions and procedures are outside v1 scope.'
+                          FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                          WHERE n.nspname=:schema
+                          UNION ALL
+                          SELECT 'trigger', format('%I.%I', n.nspname, t.tgname),
+                            'PG_TRIGGER_UNSUPPORTED', 'User triggers are outside v1 scope.'
+                          FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+                          JOIN pg_namespace n ON n.oid=c.relnamespace
+                          WHERE n.nspname=:schema AND NOT t.tgisinternal
+                          UNION ALL
+                          SELECT 'domain', format('%I.%I', n.nspname, t.typname),
+                            'PG_DOMAIN_UNSUPPORTED', 'Domains are outside v1 scope.'
+                          FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
+                          WHERE n.nspname=:schema AND t.typtype='d'
+                          UNION ALL
+                          SELECT 'composite_type', format('%I.%I', n.nspname, c.relname),
+                            'PG_COMPOSITE_UNSUPPORTED', 'Composite types are outside v1 scope.'
+                          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                          WHERE n.nspname=:schema AND c.relkind='c'
+                          UNION ALL
+                          SELECT 'range_type', format('%I.%I', n.nspname, t.typname),
+                            'PG_RANGE_UNSUPPORTED', 'Range types are outside v1 scope.'
+                          FROM pg_range r JOIN pg_type t ON t.oid=r.rngtypid
+                          JOIN pg_namespace n ON n.oid=t.typnamespace
+                          WHERE n.nspname=:schema
+                        ) unsupported
+                        """
+                    ),
+                    {"schema": schema_name},
+                )
+                blocked.extend(
+                    BlockedObject(
+                        object_type=row[0],
+                        object_name=row[1],
+                        reason_code=row[2],
+                        detail=row[3],
+                    )
+                    for row in unsupported_rows
+                )
+                privileges = connection.execute(
+                    text(
+                        "SELECT has_schema_privilege(current_user, :schema, 'CREATE'), "
+                        "coalesce(bool_or(has_table_privilege(current_user, "
+                        "format('%I.%I', schemaname, tablename), "
+                        "'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')), false) "
+                        "FROM pg_tables WHERE schemaname=:schema"
+                    ),
+                    {"schema": schema_name},
+                ).one()
+                if privileges[0] or privileges[1]:
+                    warnings.append(
+                        f"Connection has write-capable privileges in schema {schema_name}; "
+                        "inspection still ran in a REPEATABLE READ READ ONLY transaction."
+                    )
             transaction.rollback()
         except Exception:
             transaction.rollback()
@@ -138,4 +239,6 @@ def inspect_postgresql(dsn: str, *, schemas: list[str] | None = None) -> SchemaI
         timezone=settings[5],
         tables=tables,
         enums=enums,
+        blocked_objects=blocked,
+        inspection_warnings=warnings,
     )

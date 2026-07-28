@@ -5,9 +5,9 @@ import secrets
 from collections.abc import Iterator
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -16,6 +16,7 @@ from semigrate.governance import (
     approve_mapping,
     evaluate_gate,
     minimum_mapping_risk,
+    refresh_stale_approvals,
 )
 from semigrate.models import (
     ApprovalRecord,
@@ -25,14 +26,14 @@ from semigrate.models import (
     RunManifest,
 )
 from semigrate.serialization import dump_model, load_model
-from semigrate.state import StateStore
+from semigrate.state import ProjectLockedError, StateStore
 
 
 class ApproveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mapping_id: str
-    reviewer: str
+    mapping_id: str = Field(min_length=1, max_length=120)
+    reviewer: str = Field(min_length=1, max_length=160)
     acknowledge_issue_codes: list[str] = Field(default_factory=list)
 
 
@@ -59,6 +60,7 @@ def _find_plan(project_root: Path, plan_id: str) -> tuple[Path, MigrationPlan]:
     for path in _plan_files(project_root):
         plan = load_model(path, MigrationPlan)
         if plan.metadata.id == plan_id:
+            refresh_stale_approvals(plan)
             return path, plan
     raise HTTPException(status_code=404, detail="Unknown plan")
 
@@ -72,16 +74,20 @@ def create_app(
     project_root = project_root.resolve()
     token = token or secrets.token_urlsafe(32)
     store = StateStore(project_root)
-    app = FastAPI(title="Semantic Migration Compiler", version="0.1.0")
+    app = FastAPI(title="Semantic Migration Compiler", version="0.2.0")
     app.state.session_token = token
     app.state.project_root = project_root
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[allowed_origin],
         allow_credentials=False,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "PATCH"],
         allow_headers=["Authorization", "Content-Type"],
     )
+
+    @app.exception_handler(ProjectLockedError)
+    async def project_locked_handler(_request: Request, exc: ProjectLockedError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     def authorize(authorization: str | None = Header(default=None)) -> None:
         expected = f"Bearer {token}"
@@ -106,7 +112,7 @@ def create_app(
                     "coverage": plan.coverage,
                     "gate_allowed": gate.allowed,
                     "mapping_count": sum(len(entity.mappings) for entity in plan.entity_maps),
-                    "blocked_count": sum(risk.level.value == "BLOCKED" for risk in plan.risks),
+                    "blocked_count": len(gate.errors),
                 }
             )
         return response
@@ -132,7 +138,6 @@ def create_app(
         request: UpdateMappingRequest,
         _: None = Depends(authorize),
     ) -> dict[str, object]:
-        path, plan = _find_plan(project_root, plan_id)
         if request.mapping.id != mapping_id:
             raise HTTPException(status_code=422, detail="Mapping id is immutable")
         minimum_risk = minimum_mapping_risk(request.mapping.transform.kind)
@@ -140,13 +145,13 @@ def create_app(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f"{request.mapping.transform.kind} requires at least "
-                    f"{minimum_risk.value} risk"
+                    f"{request.mapping.transform.kind} requires at least {minimum_risk.value} risk"
                 ),
             )
         replacement = request.mapping.model_copy(deep=True)
         replacement.approval = ApprovalRecord(status=ApprovalStatus.PROPOSED)
         with store.write_lock():
+            path, plan = _find_plan(project_root, plan_id)
             replaced = False
             for entity in plan.entity_maps:
                 for index, mapping in enumerate(entity.mappings):
@@ -171,8 +176,8 @@ def create_app(
         request: ApproveRequest,
         _: None = Depends(authorize),
     ) -> dict[str, object]:
-        path, plan = _find_plan(project_root, plan_id)
         with store.write_lock():
+            path, plan = _find_plan(project_root, plan_id)
             approve_mapping(
                 plan,
                 request.mapping_id,
@@ -185,9 +190,12 @@ def create_app(
     @app.post("/api/plans/{plan_id}/compile")
     def compile_endpoint(plan_id: str, _: None = Depends(authorize)) -> dict[str, object]:
         _plan_path, plan = _find_plan(project_root, plan_id)
-        output = project_root / ".semigrate" / "artifacts" / plan_id / "compiled"
+        output = project_root / ".semigrate" / "artifacts" / plan_id / "compiled" / plan.fingerprint
         with store.write_lock():
-            files = compile_to_directory(plan, output)
+            if output.exists():
+                files = sorted(path for path in output.iterdir() if path.is_file())
+            else:
+                files = compile_to_directory(plan, output)
         return {"files": [str(path.relative_to(project_root)) for path in files]}
 
     @app.post("/api/plans/{plan_id}/bundle")
@@ -224,6 +232,8 @@ def create_app(
         return StreamingResponse(events(), media_type="text/event-stream")
 
     web_dist = project_root / "web" / "dist"
-    if web_dist.exists():
+    if not web_dist.is_dir():
+        web_dist = Path(__file__).resolve().parent / "web_dist"
+    if web_dist.is_dir() and (web_dist / "index.html").is_file():
         app.mount("/", StaticFiles(directory=web_dist, html=True), name="web")
     return app

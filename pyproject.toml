@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "semigrate"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first semantic migration compiler for PostgreSQL and CSV"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -14,8 +14,6 @@ authors = [{name = "ZorIgn"}]
 dependencies = [
   "charset-normalizer>=3.4",
   "fastapi>=0.140.8",
-  "openai>=1.99",
-  "polars>=1.30",
   "psycopg[binary]>=3.2",
   "pydantic>=2.10",
   "PyYAML>=6.0",
@@ -28,6 +26,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+llm = ["openai>=1.99"]
 sandbox = ["testcontainers[postgres]>=4.10"]
 dev = [
   "httpx2>=2.9.1",
@@ -45,6 +44,9 @@ semigrate = "semigrate.cli:app"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+semigrate = ["web_dist/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

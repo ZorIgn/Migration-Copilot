@@ -19,6 +19,14 @@ class GateResult:
     warnings: list[str] = field(default_factory=list)
 
 
+def _timezone_policy_supported(source_timezone: str, target_timezone: str) -> bool:
+    return source_timezone.upper() in {"UTC", "ETC/UTC", "GMT"} and target_timezone.upper() in {
+        "UTC",
+        "ETC/UTC",
+        "GMT",
+    }
+
+
 def minimum_mapping_risk(transform_kind: str) -> RiskLevel:
     if transform_kind == "copy":
         return RiskLevel.LOW
@@ -41,6 +49,13 @@ def mapping_approval_hash(plan: MigrationPlan, mapping_id: str) -> str:
     )
     entity_dependencies = entity.model_dump(mode="json", exclude={"mappings"})
     context = {**plan.approval_context, "entity_dependencies": entity_dependencies}
+    if mapping.transform.kind == "fk_remap":
+        try:
+            dependency = plan.mapping(mapping.transform.mapping_id)
+        except KeyError:
+            context["rekey_dependency"] = {"missing": mapping.transform.mapping_id}
+        else:
+            context["rekey_dependency"] = dependency.model_dump(mode="json", exclude={"approval"})
     return sha256_value(mapping.approval_payload(context))
 
 
@@ -95,6 +110,36 @@ def refresh_stale_approvals(plan: MigrationPlan) -> list[str]:
     return stale
 
 
+def _target_dependency_cycle(plan: MigrationPlan) -> list[str]:
+    graph: dict[str, set[str]] = {entity.target_table: set() for entity in plan.entity_maps}
+    for entity in plan.entity_maps:
+        for validation in entity.validations:
+            if validation.kind == "foreign_key" and validation.referred_table in graph:
+                graph[entity.target_table].add(validation.referred_table or "")
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(node: str, trail: list[str]) -> list[str]:
+        if node in visiting:
+            return trail[trail.index(node) :] + [node]
+        if node in visited:
+            return []
+        visiting.add(node)
+        for dependency in graph[node]:
+            cycle = visit(dependency, [*trail, dependency])
+            if cycle:
+                return cycle
+        visiting.remove(node)
+        visited.add(node)
+        return []
+
+    for node in graph:
+        cycle = visit(node, [node])
+        if cycle:
+            return cycle
+    return []
+
+
 def evaluate_gate(plan: MigrationPlan, *, allow_sample_release: bool = False) -> GateResult:
     errors: list[str] = []
     warnings: list[str] = []
@@ -113,19 +158,61 @@ def evaluate_gate(plan: MigrationPlan, *, allow_sample_release: bool = False) ->
         errors.append(
             "A non-zero reject threshold requires CSV_NONZERO_REJECT_THRESHOLD acknowledgement."
         )
+    cycle = _target_dependency_cycle(plan)
+    if cycle:
+        errors.append(
+            "FK_CYCLE_UNSUPPORTED: mandatory target dependency cycle " + " -> ".join(cycle)
+        )
+    all_rekeys = {
+        mapping.id: mapping
+        for candidate_entity in plan.entity_maps
+        for mapping in candidate_entity.mappings
+        if mapping.transform.kind == "rekey_uuidv5"
+    }
     for entity in plan.entity_maps:
         if not entity.row_identity:
             errors.append(f"{entity.id}: stable row identity is required.")
+        for lookup in entity.lookups:
+            if lookup.kind == "csv":
+                errors.append(
+                    f"{entity.id}: LOOKUP_CSV_UNSUPPORTED ({lookup.name}); "
+                    "v1 only supports source-table lookups."
+                )
         high_mapping_ids = {
             mapping.id for mapping in entity.mappings if mapping.risk is RiskLevel.HIGH
         }
-        business_validation_count = sum(
-            validation.kind in {"aggregate_compare", "row_compare", "predicate"}
+        covered_high_ids = {
+            mapping_id
             for validation in entity.validations
-        )
-        if high_mapping_ids and business_validation_count == 0:
-            errors.append(f"{entity.id}: HIGH mappings require a business invariant validation.")
+            if validation.kind in {"aggregate_compare", "predicate"}
+            for mapping_id in validation.mapping_ids
+        }
+        for uncovered in sorted(high_mapping_ids - covered_high_ids):
+            errors.append(
+                f"{uncovered}: HIGH mapping requires a linked business invariant validation."
+            )
         for mapping in entity.mappings:
+            if mapping.transform.kind == "parse_datetime_timezone" and not (
+                _timezone_policy_supported(
+                    mapping.transform.source_timezone,
+                    mapping.transform.target_timezone,
+                )
+            ):
+                errors.append(
+                    f"{mapping.id}: DST_POLICY_UNRESOLVED; v0.2 only compiles UTC/GMT "
+                    "timezone transforms because named-zone gap/fold resolution is ambiguous."
+                )
+            if mapping.transform.kind == "fk_remap":
+                referenced = all_rekeys.get(mapping.transform.mapping_id)
+                if referenced is None:
+                    errors.append(
+                        f"{mapping.id}: FK_REMAP_SOURCE_INVALID; referenced mapping must be "
+                        "an approved rekey_uuidv5 in this plan."
+                    )
+                elif (
+                    getattr(referenced.transform, "namespace", None) != mapping.transform.namespace
+                ):
+                    errors.append(f"{mapping.id}: FK_REMAP_NAMESPACE_MISMATCH.")
             minimum_risk = minimum_mapping_risk(mapping.transform.kind)
             if mapping.risk.rank < minimum_risk.rank:
                 errors.append(

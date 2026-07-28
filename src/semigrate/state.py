@@ -50,20 +50,41 @@ class StateStore:
                 """
             )
 
+    def _clear_stale_lock(self) -> bool:
+        try:
+            owner = int(self.lock_path.read_text(encoding="ascii").strip())
+        except (OSError, ValueError):
+            owner = -1
+        if owner > 0:
+            try:
+                os.kill(owner, 0)
+                return False
+            except OSError:
+                pass
+        self.lock_path.unlink(missing_ok=True)
+        return True
+
     @contextmanager
     def write_lock(self) -> Iterator[None]:
-        try:
-            descriptor = os.open(
-                self.lock_path,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-            )
-        except FileExistsError as exc:
-            raise ProjectLockedError("Another semigrate write job owns this project") from exc
+        descriptor: int | None = None
+        for attempt in range(2):
+            try:
+                descriptor = os.open(
+                    self.lock_path,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                )
+                break
+            except FileExistsError as exc:
+                if attempt == 0 and self._clear_stale_lock():
+                    continue
+                raise ProjectLockedError("Another semigrate write job owns this project") from exc
+        if descriptor is None:
+            raise ProjectLockedError("Could not acquire semigrate project lock")
         try:
             os.write(descriptor, str(os.getpid()).encode("ascii"))
-            os.close(descriptor)
             yield
         finally:
+            os.close(descriptor)
             self.lock_path.unlink(missing_ok=True)
 
     def upsert_job(
