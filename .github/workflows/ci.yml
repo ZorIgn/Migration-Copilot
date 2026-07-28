@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-      - run: python -m pip install -e ".[dev,sandbox]"
+      - run: python -m pip install -e ".[dev,sandbox,llm]"
       - run: python -m ruff check src tests
       - run: python -m pyright src
       - run: python -m pytest --cov=semigrate --cov-report=term-missing --cov-fail-under=70
