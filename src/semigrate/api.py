@@ -12,8 +12,18 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from semigrate.bundle import build_bundle, compile_to_directory
-from semigrate.governance import approve_mapping, evaluate_gate
-from semigrate.models import MigrationPlan
+from semigrate.governance import (
+    approve_mapping,
+    evaluate_gate,
+    minimum_mapping_risk,
+)
+from semigrate.models import (
+    ApprovalRecord,
+    ApprovalStatus,
+    MappingSpec,
+    MigrationPlan,
+    RunManifest,
+)
 from semigrate.serialization import dump_model, load_model
 from semigrate.state import StateStore
 
@@ -30,6 +40,12 @@ class BundleRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     allow_sample_release: bool = False
+
+
+class UpdateMappingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mapping: MappingSpec
 
 
 def _plan_files(project_root: Path) -> list[Path]:
@@ -90,16 +106,14 @@ def create_app(
                     "coverage": plan.coverage,
                     "gate_allowed": gate.allowed,
                     "mapping_count": sum(len(entity.mappings) for entity in plan.entity_maps),
-                    "blocked_count": sum(
-                        risk.level.value == "BLOCKED" for risk in plan.risks
-                    ),
+                    "blocked_count": sum(risk.level.value == "BLOCKED" for risk in plan.risks),
                 }
             )
         return response
 
     @app.get("/api/plans/{plan_id}")
     def plan_detail(plan_id: str, _: None = Depends(authorize)) -> dict[str, object]:
-        _, plan = _find_plan(project_root, plan_id)
+        _plan_path, plan = _find_plan(project_root, plan_id)
         gate = evaluate_gate(plan)
         return {
             "plan": plan.model_dump(mode="json"),
@@ -109,6 +123,46 @@ def create_app(
                 "errors": gate.errors,
                 "warnings": gate.warnings,
             },
+        }
+
+    @app.patch("/api/plans/{plan_id}/mappings/{mapping_id}")
+    def update_mapping(
+        plan_id: str,
+        mapping_id: str,
+        request: UpdateMappingRequest,
+        _: None = Depends(authorize),
+    ) -> dict[str, object]:
+        path, plan = _find_plan(project_root, plan_id)
+        if request.mapping.id != mapping_id:
+            raise HTTPException(status_code=422, detail="Mapping id is immutable")
+        minimum_risk = minimum_mapping_risk(request.mapping.transform.kind)
+        if request.mapping.risk.rank < minimum_risk.rank:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"{request.mapping.transform.kind} requires at least "
+                    f"{minimum_risk.value} risk"
+                ),
+            )
+        replacement = request.mapping.model_copy(deep=True)
+        replacement.approval = ApprovalRecord(status=ApprovalStatus.PROPOSED)
+        with store.write_lock():
+            replaced = False
+            for entity in plan.entity_maps:
+                for index, mapping in enumerate(entity.mappings):
+                    if mapping.id == mapping_id:
+                        entity.mappings[index] = replacement
+                        replaced = True
+                        break
+                if replaced:
+                    break
+            if not replaced:
+                raise HTTPException(status_code=404, detail="Unknown mapping")
+            dump_model(path, plan)
+        return {
+            "updated": mapping_id,
+            "approval_status": replacement.approval.status.value,
+            "fingerprint": plan.fingerprint,
         }
 
     @app.post("/api/plans/{plan_id}/approve")
@@ -130,7 +184,7 @@ def create_app(
 
     @app.post("/api/plans/{plan_id}/compile")
     def compile_endpoint(plan_id: str, _: None = Depends(authorize)) -> dict[str, object]:
-        _, plan = _find_plan(project_root, plan_id)
+        _plan_path, plan = _find_plan(project_root, plan_id)
         output = project_root / ".semigrate" / "artifacts" / plan_id / "compiled"
         with store.write_lock():
             files = compile_to_directory(plan, output)
@@ -142,12 +196,17 @@ def create_app(
         request: BundleRequest,
         _: None = Depends(authorize),
     ) -> dict[str, object]:
-        _, plan = _find_plan(project_root, plan_id)
+        _plan_path, plan = _find_plan(project_root, plan_id)
         output = project_root / "semantic-migrations" / plan_id / "bundle"
+        run_path = project_root / ".semigrate" / "artifacts" / plan_id / "run-report.json"
+        if not run_path.is_file():
+            raise HTTPException(status_code=409, detail="A passed sandbox run is required")
+        run_manifest = load_model(run_path, RunManifest)
         with store.write_lock():
             manifest = build_bundle(
                 plan,
                 output,
+                run_manifest=run_manifest,
                 allow_sample_release=request.allow_sample_release,
             )
         return manifest.model_dump(mode="json")
@@ -168,4 +227,3 @@ def create_app(
     if web_dist.exists():
         app.mount("/", StaticFiles(directory=web_dist, html=True), name="web")
     return app
-

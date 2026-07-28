@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Iterator
 
 
 class ProjectLockedError(RuntimeError):
@@ -97,4 +97,3 @@ class StateStore:
                 "FROM jobs ORDER BY created_at DESC"
             )
             return [dict(row) for row in rows]
-

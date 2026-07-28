@@ -127,6 +127,7 @@ class SchemaIR(StrictModel):
     enums: list[EnumIR] = Field(default_factory=list)
     blocked_objects: list[BlockedObject] = Field(default_factory=list)
     input_fingerprint: str | None = None
+    source_options: dict[str, Any] = Field(default_factory=dict)
 
     def canonical_payload(self) -> dict[str, Any]:
         payload = self.model_dump(mode="json", exclude_none=True)
@@ -324,6 +325,7 @@ class ApprovalRecord(StrictModel):
 class MappingSpec(StrictModel):
     id: str
     target: str
+    target_type: str | None = None
     transform: TransformSpec
     null_policy: NullPolicy = NullPolicy.ERROR
     error_policy: ErrorPolicy = ErrorPolicy.ABORT
@@ -355,9 +357,34 @@ class ValidationSpec(StrictModel):
     expression: str | None = None
     aggregate: Literal["count", "sum", "min", "max"] | None = None
     source_expression: str | None = None
+    referred_table: str | None = None
+    referred_columns: list[str] = Field(default_factory=list)
     absolute_tolerance: float = 0
     relative_tolerance: float = 0
     required: bool = True
+
+    @model_validator(mode="after")
+    def validate_shape(self) -> ValidationSpec:
+        if self.kind in {"not_null", "unique"} and not self.columns:
+            raise ValueError(f"{self.kind} validation requires columns")
+        if self.kind == "foreign_key":
+            if not self.columns or not self.referred_table or not self.referred_columns:
+                raise ValueError(
+                    "foreign_key validation requires columns, referred_table, "
+                    "and referred_columns"
+                )
+            if len(self.columns) != len(self.referred_columns):
+                raise ValueError("foreign_key column counts must match")
+        if self.kind == "aggregate_compare":
+            if len(self.columns) != 1 or self.aggregate is None:
+                raise ValueError(
+                    "aggregate_compare requires exactly one target column and aggregate"
+                )
+            if self.absolute_tolerance < 0 or self.relative_tolerance < 0:
+                raise ValueError("aggregate tolerances cannot be negative")
+        if self.kind in {"predicate", "enum_coverage"} and not self.expression:
+            raise ValueError(f"{self.kind} validation requires expression")
+        return self
 
 
 class LookupSource(StrictModel):
@@ -373,6 +400,8 @@ class EntityMap(StrictModel):
     source_table: str
     target_table: str
     row_identity: list[str]
+    source_columns: list[str] = Field(default_factory=list)
+    source_column_types: dict[str, str] = Field(default_factory=dict)
     write_policy: WritePolicy = WritePolicy.INSERT_ONLY
     conflict_columns: list[str] = Field(default_factory=list)
     lookups: list[LookupSource] = Field(default_factory=list)
@@ -415,6 +444,8 @@ class MigrationPlan(StrictModel):
     profile_fingerprint: str | None = None
     coverage: Literal["sample", "full", "schema_only"] = "schema_only"
     allowed_reject_count: int = 0
+    release_acknowledgements: list[str] = Field(default_factory=list)
+    source_options: dict[str, Any] = Field(default_factory=dict)
     entity_maps: list[EntityMap]
     risks: list[RiskIssue] = Field(default_factory=list)
 
@@ -426,6 +457,8 @@ class MigrationPlan(StrictModel):
             "profile_fingerprint": self.profile_fingerprint,
             "compiler_version": self.metadata.compiler_version,
             "target_postgres_major": self.target_postgres_major,
+            "allowed_reject_count": self.allowed_reject_count,
+            "release_acknowledgements": self.release_acknowledgements,
         }
 
     @property
@@ -461,6 +494,8 @@ class RunManifest(StrictModel):
     compiler_version: str
     target_postgres_major: int
     status: Literal["created", "compiled", "passed", "failed"]
+    sandboxed: bool = False
+    database_image: str | None = None
     snapshot: DataSnapshotManifest
     started_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     completed_at: datetime | None = None
@@ -481,4 +516,3 @@ class BundleManifest(StrictModel):
     target_postgres_major: int
     coverage: Literal["sample", "full", "schema_only"]
     files: list[BundleFile]
-

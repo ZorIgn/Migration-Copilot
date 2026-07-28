@@ -1,0 +1,20 @@
+[project]
+name = "migration-copilot"
+target_postgres_major = 17
+default_source_schema = "legacy"
+default_target_schema = "public"
+
+[limits]
+max_tables = 200
+max_columns = 5000
+profile_rows_per_table = 100000
+profile_rows_total = 1000000
+csv_bytes = 2147483648
+
+[sandbox]
+cpu = 2
+memory_mb = 4096
+disk_mb = 10240
+timeout_seconds = 1800
+timezone = "UTC"
+locale = "C.UTF-8"

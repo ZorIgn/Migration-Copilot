@@ -19,9 +19,29 @@ class GateResult:
     warnings: list[str] = field(default_factory=list)
 
 
+def minimum_mapping_risk(transform_kind: str) -> RiskLevel:
+    if transform_kind == "copy":
+        return RiskLevel.LOW
+    if transform_kind in {
+        "cast",
+        "constant",
+        "scale_round",
+        "parse_datetime_timezone",
+    }:
+        return RiskLevel.MEDIUM
+    return RiskLevel.HIGH
+
+
 def mapping_approval_hash(plan: MigrationPlan, mapping_id: str) -> str:
     mapping = plan.mapping(mapping_id)
-    return sha256_value(mapping.approval_payload(plan.approval_context))
+    entity = next(
+        entity
+        for entity in plan.entity_maps
+        if any(candidate.id == mapping_id for candidate in entity.mappings)
+    )
+    entity_dependencies = entity.model_dump(mode="json", exclude={"mappings"})
+    context = {**plan.approval_context, "entity_dependencies": entity_dependencies}
+    return sha256_value(mapping.approval_payload(context))
 
 
 def approve_mapping(
@@ -32,6 +52,12 @@ def approve_mapping(
     acknowledge_issue_codes: list[str] | None = None,
 ) -> None:
     mapping = plan.mapping(mapping_id)
+    minimum_risk = minimum_mapping_risk(mapping.transform.kind)
+    if mapping.risk.rank < minimum_risk.rank:
+        raise ValueError(
+            f"{mapping_id} declares {mapping.risk.value}, but "
+            f"{mapping.transform.kind} requires at least {minimum_risk.value}"
+        )
     acknowledgements = sorted(set(acknowledge_issue_codes or []))
     missing = set(mapping.issue_codes) - set(acknowledgements)
     if mapping.risk is RiskLevel.HIGH and missing:
@@ -80,6 +106,13 @@ def evaluate_gate(plan: MigrationPlan, *, allow_sample_release: bool = False) ->
         errors.append("Sample-only plans require explicit release acknowledgement.")
     if plan.coverage == "sample":
         warnings.append("Validation applies to a sample snapshot, not all production rows.")
+    if (
+        plan.allowed_reject_count > 0
+        and "CSV_NONZERO_REJECT_THRESHOLD" not in plan.release_acknowledgements
+    ):
+        errors.append(
+            "A non-zero reject threshold requires CSV_NONZERO_REJECT_THRESHOLD acknowledgement."
+        )
     for entity in plan.entity_maps:
         if not entity.row_identity:
             errors.append(f"{entity.id}: stable row identity is required.")
@@ -91,10 +124,14 @@ def evaluate_gate(plan: MigrationPlan, *, allow_sample_release: bool = False) ->
             for validation in entity.validations
         )
         if high_mapping_ids and business_validation_count == 0:
-            errors.append(
-                f"{entity.id}: HIGH mappings require a business invariant validation."
-            )
+            errors.append(f"{entity.id}: HIGH mappings require a business invariant validation.")
         for mapping in entity.mappings:
+            minimum_risk = minimum_mapping_risk(mapping.transform.kind)
+            if mapping.risk.rank < minimum_risk.rank:
+                errors.append(
+                    f"{mapping.id}: declared risk {mapping.risk.value} is below "
+                    f"the {minimum_risk.value} minimum for {mapping.transform.kind}."
+                )
             if mapping.risk is RiskLevel.BLOCKED:
                 errors.append(f"{mapping.id}: mapping risk is BLOCKED.")
             if mapping.approval.status is not ApprovalStatus.APPROVED:
@@ -104,12 +141,7 @@ def evaluate_gate(plan: MigrationPlan, *, allow_sample_release: bool = False) ->
             if mapping.approval.approved_hash != expected:
                 errors.append(f"{mapping.id}: approval hash is stale.")
             if mapping.risk is RiskLevel.HIGH:
-                missing = set(mapping.issue_codes) - set(
-                    mapping.approval.acknowledged_issue_codes
-                )
+                missing = set(mapping.issue_codes) - set(mapping.approval.acknowledged_issue_codes)
                 if missing:
-                    errors.append(
-                        f"{mapping.id}: unacknowledged HIGH issues {sorted(missing)}."
-                    )
+                    errors.append(f"{mapping.id}: unacknowledged HIGH issues {sorted(missing)}.")
     return GateResult(allowed=not errors, errors=errors, warnings=warnings)
-

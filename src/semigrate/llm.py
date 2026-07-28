@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 from openai import OpenAI
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from semigrate.models import MigrationPlan, SchemaIR
 
@@ -132,7 +132,9 @@ class OpenAIProposer:
         api_key: str | None = None,
     ):
         self.model = model
-        self.client = OpenAI(base_url=base_url, api_key=api_key) if base_url else OpenAI(api_key=api_key)
+        self.client = (
+            OpenAI(base_url=base_url, api_key=api_key) if base_url else OpenAI(api_key=api_key)
+        )
         self.provider = "openai-compatible" if base_url else "openai"
 
     def propose(self, context: dict[str, object]) -> LLMCallReceipt:
@@ -160,4 +162,3 @@ class OpenAIProposer:
             request_hash=hashlib.sha256(request_text.encode("utf-8")).hexdigest(),
             proposal=response.output_parsed,
         )
-

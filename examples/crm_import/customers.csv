@@ -1,0 +1,4 @@
+Customer ID,Full Name,Mobile,Customer Tier,Annual Spend
+1,Alice Wong,+85261234567,VIP,128000
+2,Bob Chan,+85262345678,Standard,42000
+3,Invalid Row,not-a-phone,Unknown,around 20k

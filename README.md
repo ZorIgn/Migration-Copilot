@@ -19,19 +19,22 @@ CSV imports, never exposes a production write command, and works without an LLM.
 ## Quick start
 
 ```powershell
-python -m pip install -e ".[dev,sandbox]"
-semigrate init demo
-semigrate inspect examples/ecommerce/source.sql --kind ddl --output source.schema.json
-semigrate inspect examples/ecommerce/target.sql --kind ddl --output target.schema.json
-semigrate plan source.schema.json target.schema.json --output semantic-migrations/demo/migration.yaml
-semigrate approve semantic-migrations/demo/migration.yaml --all
-semigrate compile semantic-migrations/demo/migration.yaml --output .semigrate/compiled
-semigrate bundle semantic-migrations/demo/migration.yaml --output semantic-migrations/demo/bundle
-semigrate verify semantic-migrations/demo/bundle
+uv sync --all-extras --frozen
+uv run semigrate init demo
+uv run semigrate inspect examples/ecommerce/source.sql --kind ddl --output source.schema.json
+uv run semigrate inspect examples/ecommerce/target.sql --kind ddl --output target.schema.json
+uv run semigrate plan source.schema.json target.schema.json --output semantic-migrations/demo/migration.yaml
+uv run semigrate approve semantic-migrations/demo/migration.yaml --all
+uv run semigrate compile semantic-migrations/demo/migration.yaml --output .semigrate/compiled
+uv run semigrate test semantic-migrations/demo/migration.yaml --docker --setup-sql examples/ecommerce/setup.sql
+uv run semigrate bundle semantic-migrations/demo/migration.yaml --output semantic-migrations/demo/bundle
+uv run semigrate verify semantic-migrations/demo/bundle
 ```
 
-The generated SQL is for an external DBA or CI runner. `semigrate` deliberately
-does not implement a production `apply` command.
+A release bundle requires a successful ephemeral PostgreSQL run bound to the exact
+plan fingerprint, compiler version, and PostgreSQL major. Syntax-only testing cannot
+satisfy that gate. The generated SQL is for an external DBA or CI runner; `semigrate`
+deliberately does not implement a production `apply` command.
 
 ## Safety model
 

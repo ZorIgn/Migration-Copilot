@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from difflib import SequenceMatcher
+from typing import Literal, cast
 from uuid import NAMESPACE_URL, uuid5
 
 try:
@@ -102,6 +103,9 @@ def propose_plan(
     entity_maps: list[EntityMap] = []
     risks: list[RiskIssue] = []
     target_major = target_postgres_major or target.postgres_major or 17
+    if target_major not in {16, 17, 18}:
+        raise ValueError("Target PostgreSQL major must be 16, 17, or 18")
+    target_major = cast(Literal[16, 17, 18], target_major)
 
     for blocked in [*source.blocked_objects, *target.blocked_objects]:
         risks.append(
@@ -123,7 +127,10 @@ def propose_plan(
                 RiskIssue(
                     code="TARGET_TABLE_NO_SOURCE",
                     level=RiskLevel.BLOCKED,
-                    message=f"No source table candidate for {target_table.schema_name}.{target_table.name}",
+                    message=(
+                        f"No source table candidate for {target_table.schema_name}."
+                        f"{target_table.name}"
+                    ),
                 )
             )
             continue
@@ -170,7 +177,8 @@ def propose_plan(
             target_family = base_type(target_column.data_type)
             evidence = [
                 f"name_similarity={name_similarity(source_column.name, target_column.name):.3f}",
-                f"type_compatibility={type_score(source_column.data_type, target_column.data_type):.3f}",
+                "type_compatibility="
+                f"{type_score(source_column.data_type, target_column.data_type):.3f}",
                 f"candidate_score={best_score:.3f}",
             ]
             issue_codes: list[str] = []
@@ -197,7 +205,10 @@ def propose_plan(
                         source_expression=f"{source_ref} * 100",
                     )
                 )
-            elif source_family == target_family and source_column.data_type == target_column.data_type:
+            elif (
+                source_family == target_family
+                and source_column.data_type == target_column.data_type
+            ):
                 transform = CopyTransform(source=source_ref)
                 risk = RiskLevel.LOW
             else:
@@ -218,12 +229,11 @@ def propose_plan(
                 MappingSpec(
                     id=_mapping_id(entity_id, target_column.name),
                     target=target_column.name,
+                    target_type=target_column.data_type,
                     transform=transform,
                     null_policy=null_policy,
                     error_policy=(
-                        ErrorPolicy.QUARANTINE
-                        if source.source_kind == "csv"
-                        else ErrorPolicy.ABORT
+                        ErrorPolicy.QUARANTINE if source.source_kind == "csv" else ErrorPolicy.ABORT
                     ),
                     risk=risk,
                     evidence=evidence,
@@ -237,7 +247,10 @@ def propose_plan(
                 RiskIssue(
                     code="SOURCE_IDENTITY_UNSTABLE",
                     level=RiskLevel.BLOCKED,
-                    message=f"{source_table.schema_name}.{source_table.name} has no non-null PK/unique key",
+                    message=(
+                        f"{source_table.schema_name}.{source_table.name} has no non-null "
+                        "PK/unique key"
+                    ),
                 )
             )
         entity_maps.append(
@@ -246,6 +259,10 @@ def propose_plan(
                 source_table=f"{source_table.schema_name}.{source_table.name}",
                 target_table=f"{target_table.schema_name}.{target_table.name}",
                 row_identity=row_identity,
+                source_columns=[column.name for column in source_table.columns],
+                source_column_types={
+                    column.name: column.data_type for column in source_table.columns
+                },
                 mappings=mappings,
                 validations=validations,
             )
@@ -260,7 +277,7 @@ def propose_plan(
         source_schema=source.tables[0].schema_name if source.tables else "legacy",
         target_schema=target.tables[0].schema_name if target.tables else "public",
         coverage="schema_only",
+        source_options=source.source_options,
         entity_maps=entity_maps,
         risks=risks,
     )
-

@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import os
 import secrets
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, NoReturn
+from uuid import uuid4
 
 import typer
 
@@ -24,7 +26,7 @@ from semigrate.inspectors import (
     profile_csv,
 )
 from semigrate.matching import propose_plan
-from semigrate.models import MigrationPlan, SchemaIR
+from semigrate.models import DataSnapshotManifest, MigrationPlan, RunManifest, SchemaIR
 from semigrate.sandbox import run_ephemeral_postgres, syntax_check
 from semigrate.serialization import dump_model, load_model
 
@@ -35,7 +37,7 @@ app = typer.Typer(
 )
 
 
-def _fail(message: str, code: int = 2) -> None:
+def _fail(message: str, code: int = 2) -> NoReturn:
     typer.secho(message, fg=typer.colors.RED, err=True)
     raise typer.Exit(code)
 
@@ -54,7 +56,7 @@ def init(
         config.write_text(
             "[project]\n"
             f'name = "{name}"\n'
-            'target_postgres_major = 17\n'
+            "target_postgres_major = 17\n"
             'default_source_schema = "legacy"\n'
             'default_target_schema = "public"\n',
             encoding="utf-8",
@@ -128,6 +130,7 @@ def plan_command(
     plan_id: Annotated[str | None, typer.Option("--id")] = None,
     name: Annotated[str | None, typer.Option("--name")] = None,
     target_postgres_major: Annotated[int | None, typer.Option("--target-postgres-major")] = None,
+    allowed_reject_count: Annotated[int, typer.Option("--allowed-reject-count")] = 0,
 ) -> None:
     """Generate deterministic, unapproved mapping candidates."""
     try:
@@ -141,6 +144,9 @@ def plan_command(
             name=name,
             target_postgres_major=target_postgres_major,
         )
+        if allowed_reject_count < 0:
+            _fail("--allowed-reject-count cannot be negative", 2)
+        result.allowed_reject_count = allowed_reject_count
         dump_model(output, result)
     except Exception as exc:
         _fail(f"Plan generation failed: {exc}", 2)
@@ -157,12 +163,24 @@ def approve(
         "GIT_AUTHOR_EMAIL", os.environ.get("USERNAME", "local-reviewer")
     ),
     acknowledge_high: Annotated[bool, typer.Option("--acknowledge-high")] = False,
+    acknowledge_reject_threshold: Annotated[
+        bool, typer.Option("--acknowledge-reject-threshold")
+    ] = False,
 ) -> None:
     """Hash-bind an approval to exact mapping and plan context."""
     if not mapping_id and not all_mappings:
         _fail("Provide --mapping ID or --all")
     try:
         plan = load_model(plan_path, MigrationPlan)
+        if acknowledge_reject_threshold:
+            if plan.allowed_reject_count <= 0:
+                _fail("No non-zero reject threshold to acknowledge", 2)
+            plan.release_acknowledgements = sorted(
+                {
+                    *plan.release_acknowledgements,
+                    "CSV_NONZERO_REJECT_THRESHOLD",
+                }
+            )
         ids = (
             [mapping_id]
             if mapping_id
@@ -202,6 +220,8 @@ def test_command(
     plan_path: Annotated[Path, typer.Argument()],
     setup_sql: Annotated[Path | None, typer.Option("--setup-sql")] = None,
     docker: Annotated[bool, typer.Option("--docker")] = False,
+    csv_path: Annotated[Path | None, typer.Option("--csv-path")] = None,
+    run_report: Annotated[Path | None, typer.Option("--run-report")] = None,
 ) -> None:
     """Validate SQL syntax, and optionally run inside ephemeral PostgreSQL."""
     try:
@@ -210,6 +230,8 @@ def test_command(
         errors = syntax_check(compiled)
         if errors:
             _fail("SQL syntax validation failed:\n" + "\n".join(errors), 4)
+        diagnostics: list[str] = []
+        status = "compiled"
         if docker:
             if setup_sql is None:
                 _fail("--docker requires --setup-sql", 2)
@@ -217,9 +239,34 @@ def test_command(
                 compiled,
                 setup_sql=setup_sql.read_text(encoding="utf-8"),
                 postgres_major=plan.target_postgres_major,
+                plan=plan,
+                csv_path=csv_path,
             )
+            diagnostics.extend(result.diagnostics)
             if not result.passed:
                 _fail("\n".join(result.diagnostics), 5)
+            status = "passed"
+        report = RunManifest(
+            run_id=uuid4().hex,
+            plan_fingerprint=plan.fingerprint,
+            compiler_version=plan.metadata.compiler_version,
+            target_postgres_major=plan.target_postgres_major,
+            status=status,
+            sandboxed=docker,
+            database_image=(f"postgres:{plan.target_postgres_major}-alpine" if docker else None),
+            snapshot=DataSnapshotManifest(
+                source_fingerprint=plan.source_fingerprint,
+                profile_fingerprint=plan.profile_fingerprint,
+                coverage=plan.coverage,
+            ),
+            started_at=datetime.now(UTC),
+            completed_at=datetime.now(UTC),
+            diagnostics=diagnostics,
+        )
+        destination = run_report or (
+            Path(".semigrate") / "artifacts" / plan.metadata.id / "run-report.json"
+        )
+        dump_model(destination, report)
     except typer.Exit:
         raise
     except Exception as exc:
@@ -231,14 +278,20 @@ def test_command(
 def bundle(
     plan_path: Annotated[Path, typer.Argument()],
     output: Annotated[Path, typer.Option("--output", "-o")],
+    run_report: Annotated[Path | None, typer.Option("--run-report")] = None,
     allow_sample_release: Annotated[bool, typer.Option("--allow-sample-release")] = False,
 ) -> None:
     """Build a content-addressed bundle after the governance gate passes."""
     try:
         plan = load_model(plan_path, MigrationPlan)
+        report_path = run_report or (
+            Path(".semigrate") / "artifacts" / plan.metadata.id / "run-report.json"
+        )
+        run_manifest = load_model(report_path, RunManifest)
         manifest = build_bundle(
             plan,
             output,
+            run_manifest=run_manifest,
             allow_sample_release=allow_sample_release,
         )
     except Exception as exc:
@@ -294,4 +347,3 @@ def review(
     )
     typer.echo(f"Review URL: http://127.0.0.1:{port}/#token={token}")
     uvicorn.run(local_app, host="127.0.0.1", port=port, log_level="info")
-

@@ -5,12 +5,13 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from typing import cast
 
 from semigrate import __version__
 from semigrate.canonical import sha256_file
 from semigrate.compiler import CompiledMigration, compile_plan
 from semigrate.governance import evaluate_gate
-from semigrate.models import BundleFile, BundleManifest, MigrationPlan
+from semigrate.models import BundleFile, BundleManifest, MigrationPlan, RunManifest
 from semigrate.serialization import dump_model
 
 DETERMINISTIC_FILES = {
@@ -75,17 +76,15 @@ def _risk_report(plan: MigrationPlan) -> dict[str, object]:
         "plan_fingerprint": plan.fingerprint,
         "coverage": plan.coverage,
         "blocked": [
-            risk.model_dump(mode="json")
-            for risk in plan.risks
-            if risk.level.value == "BLOCKED"
+            risk.model_dump(mode="json") for risk in plan.risks if risk.level.value == "BLOCKED"
         ],
         "mappings": mapping_rows,
     }
 
 
 def _risk_html(report: dict[str, object]) -> str:
-    rows = []
-    for mapping in report["mappings"]:
+    rows: list[str] = []
+    for mapping in cast(list[dict[str, object]], report["mappings"]):
         row = mapping
         rows.append(
             "<tr>"
@@ -95,7 +94,7 @@ def _risk_html(report: dict[str, object]) -> str:
             "</tr>"
         )
     return (
-        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
+        '<!doctype html><html lang="en"><meta charset="utf-8">'
         "<title>semigrate risk report</title>"
         "<style>body{font:15px sans-serif;margin:3rem;color:#18201f}"
         "table{border-collapse:collapse;width:100%}th,td{padding:.6rem;"
@@ -114,11 +113,22 @@ def build_bundle(
     plan: MigrationPlan,
     output: Path,
     *,
+    run_manifest: RunManifest,
     allow_sample_release: bool = False,
 ) -> BundleManifest:
     gate = evaluate_gate(plan, allow_sample_release=allow_sample_release)
-    if not gate.allowed:
-        raise ValueError("Bundle gate failed:\n- " + "\n- ".join(gate.errors))
+    run_errors: list[str] = []
+    if run_manifest.status != "passed" or not run_manifest.sandboxed:
+        run_errors.append("A passed PostgreSQL sandbox run is required.")
+    if run_manifest.plan_fingerprint != plan.fingerprint:
+        run_errors.append("Sandbox run is stale for the current plan fingerprint.")
+    if run_manifest.compiler_version != plan.metadata.compiler_version:
+        run_errors.append("Sandbox run used a different compiler version.")
+    if run_manifest.target_postgres_major != plan.target_postgres_major:
+        run_errors.append("Sandbox run used a different PostgreSQL major.")
+    errors = [*gate.errors, *run_errors]
+    if errors:
+        raise ValueError("Bundle gate failed:\n- " + "\n- ".join(errors))
     if output.exists():
         raise FileExistsError(f"Refusing to replace existing bundle {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -147,19 +157,7 @@ def build_bundle(
             )
             + "\n",
         )
-        _write_text(
-            temp_root / "run-report.json",
-            json.dumps(
-                {
-                    "plan_id": plan.metadata.id,
-                    "status": "compiled",
-                    "warnings": gate.warnings,
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
-        )
+        dump_model(temp_root / "run-report.json", run_manifest)
         initial_files = sorted(path for path in temp_root.iterdir() if path.is_file())
         manifest = BundleManifest(
             plan_id=plan.metadata.id,
@@ -178,11 +176,11 @@ def build_bundle(
         )
         dump_model(temp_root / "manifest.json", manifest)
         checksum_files = sorted(
-            path for path in temp_root.iterdir() if path.is_file() and path.name != "checksums.sha256"
+            path
+            for path in temp_root.iterdir()
+            if path.is_file() and path.name != "checksums.sha256"
         )
-        checksum_text = "".join(
-            f"{sha256_file(path)}  {path.name}\n" for path in checksum_files
-        )
+        checksum_text = "".join(f"{sha256_file(path)}  {path.name}\n" for path in checksum_files)
         _write_text(temp_root / "checksums.sha256", checksum_text)
         os.replace(temp_root, output)
     except Exception:
@@ -218,4 +216,3 @@ def verify_bundle(directory: Path) -> list[str]:
     for unexpected in sorted(actual_names - expected_names):
         failures.append(f"Untracked file: {unexpected}")
     return failures
-

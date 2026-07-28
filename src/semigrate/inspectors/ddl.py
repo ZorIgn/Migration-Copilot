@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Literal, cast
 
 from semigrate.canonical import sha256_file
 from semigrate.models import (
@@ -149,7 +150,9 @@ def _parse_table_constraint(raw: str) -> tuple[ConstraintIR | None, ForeignKeyIR
     return None, None
 
 
-def _parse_column(raw: str, ordinal: int) -> tuple[ColumnIR, list[ConstraintIR]]:
+def _parse_column(
+    raw: str, ordinal: int
+) -> tuple[ColumnIR, list[ConstraintIR], ForeignKeyIR | None]:
     match = re.match(rf"({IDENTIFIER})\s+(.+)$", raw.strip(), re.S)
     if not match:
         raise ValueError(f"Cannot parse column definition: {raw}")
@@ -175,6 +178,26 @@ def _parse_column(raw: str, ordinal: int) -> tuple[ColumnIR, list[ConstraintIR]]
         nullable = False
     if re.search(r"\bUNIQUE\b", clauses, re.I):
         constraints.append(ConstraintIR(kind="unique", columns=[name]))
+    foreign_key: ForeignKeyIR | None = None
+    reference = re.search(
+        rf"\bREFERENCES\s+{QUALIFIED}\s*\((.*?)\)"
+        r"(?:\s+ON\s+DELETE\s+(\w+))?(?:\s+ON\s+UPDATE\s+(\w+))?",
+        clauses,
+        re.I | re.S,
+    )
+    if reference:
+        referred_schema, referred_table = _split_qualified(
+            reference.group(1), reference.group(2)
+        )
+        foreign_key = ForeignKeyIR(
+            columns=[name],
+            referred_schema=referred_schema,
+            referred_table=referred_table,
+            referred_columns=_column_names(reference.group(3)),
+            on_delete=reference.group(4).upper() if reference.group(4) else None,
+            on_update=reference.group(5).upper() if reference.group(5) else None,
+            deferrable="DEFERRABLE" in clauses.upper(),
+        )
     return (
         ColumnIR(
             name=name,
@@ -186,6 +209,7 @@ def _parse_column(raw: str, ordinal: int) -> tuple[ColumnIR, list[ConstraintIR]]
             ordinal=ordinal,
         ),
         constraints,
+        foreign_key,
     )
 
 
@@ -210,9 +234,7 @@ def inspect_ddl(path: Path, *, postgres_major: int) -> SchemaIR:
         ]
         enums.append(EnumIR(schema_name=schema_name, name=enum_name, values=values))
 
-    table_pattern = re.compile(
-        rf"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{QUALIFIED}\s*\(", re.I
-    )
+    table_pattern = re.compile(rf"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{QUALIFIED}\s*\(", re.I)
     for match in table_pattern.finditer(text):
         schema_name, table_name = _split_qualified(match.group(1), match.group(2))
         open_index = match.end() - 1
@@ -250,9 +272,13 @@ def inspect_ddl(path: Path, *, postgres_major: int) -> SchemaIR:
                         )
                     )
                 continue
-            column, inline_constraints = _parse_column(item, len(columns))
+            column, inline_constraints, inline_foreign_key = _parse_column(
+                item, len(columns)
+            )
             columns.append(column)
             constraints.extend(inline_constraints)
+            if inline_foreign_key:
+                foreign_keys.append(inline_foreign_key)
         tables.append(
             TableIR(
                 schema_name=schema_name,
@@ -260,6 +286,40 @@ def inspect_ddl(path: Path, *, postgres_major: int) -> SchemaIR:
                 columns=columns,
                 constraints=constraints,
                 foreign_keys=foreign_keys,
+            )
+        )
+
+    table_by_name = {
+        (table.schema_name, table.name): table for table in tables
+    }
+    index_pattern = re.compile(
+        rf"CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+        rf"({IDENTIFIER})\s+ON\s+{QUALIFIED}"
+        r"(?:\s+USING\s+\w+)?\s*\((.*?)\)\s*;",
+        re.I | re.S,
+    )
+    for match in index_pattern.finditer(text):
+        schema_name, table_name = _split_qualified(match.group(3), match.group(4))
+        table = table_by_name.get((schema_name, table_name))
+        if table is None:
+            blocked.append(
+                BlockedObject(
+                    object_type="index",
+                    object_name=_unquote(match.group(2)),
+                    reason_code="DDL_INDEX_TARGET_UNKNOWN",
+                    detail=f"Index target {schema_name}.{table_name} was not parsed.",
+                )
+            )
+            continue
+        body = match.group(5).strip()
+        raw_items = _split_top_level(body)
+        simple_columns = all(re.fullmatch(IDENTIFIER, item.strip()) for item in raw_items)
+        table.constraints.append(
+            ConstraintIR(
+                name=_unquote(match.group(2)),
+                kind="unique" if match.group(1) else "index",
+                columns=_column_names(body) if simple_columns else [],
+                expression=None if simple_columns else body,
             )
         )
 
@@ -271,6 +331,10 @@ def inspect_ddl(path: Path, *, postgres_major: int) -> SchemaIR:
         "trigger": r"CREATE\s+TRIGGER\s+([^\s(]+)",
         "extension": r"CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s;]+)",
         "domain": r"CREATE\s+DOMAIN\s+([^\s]+)",
+        "composite_type": r"CREATE\s+TYPE\s+([^\s]+)\s+AS\s*\(",
+        "range_type": r"CREATE\s+TYPE\s+([^\s]+)\s+AS\s+RANGE\b",
+        "collation": r"CREATE\s+COLLATION\s+([^\s;]+)",
+        "alter_table": r"ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;]+)",
     }
     for object_type, pattern in unsupported.items():
         for match in re.finditer(pattern, text, re.I):
@@ -287,10 +351,9 @@ def inspect_ddl(path: Path, *, postgres_major: int) -> SchemaIR:
         raise ValueError(f"No supported CREATE TABLE statements found in {path}")
     return SchemaIR(
         source_kind="ddl",
-        postgres_major=postgres_major,
+        postgres_major=cast(Literal[16, 17, 18], postgres_major),
         tables=tables,
         enums=enums,
         blocked_objects=blocked,
         input_fingerprint=sha256_file(path),
     )
-

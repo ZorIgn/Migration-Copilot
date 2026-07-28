@@ -1,0 +1,26 @@
+[
+  {
+    "id": "ecommerce",
+    "source": "examples/ecommerce/source.sql",
+    "target": "examples/ecommerce/target.sql",
+    "expected": {
+      "id": "id",
+      "customer_id": "customer_id",
+      "amount_cents": "total",
+      "status": "status",
+      "created_at": "created_at"
+    }
+  },
+  {
+    "id": "crm_csv",
+    "source": "examples/crm_import/customers.csv",
+    "target": "examples/crm_import/target.sql",
+    "expected": {
+      "customer_id": "Customer ID",
+      "full_name": "Full Name",
+      "mobile": "Mobile",
+      "customer_tier": "Customer Tier",
+      "annual_spend": "Annual Spend"
+    }
+  }
+]

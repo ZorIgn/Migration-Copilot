@@ -1,0 +1,210 @@
+allowed_reject_count: 0
+api_version: semigrate.io/v1alpha1
+coverage: schema_only
+entity_maps:
+- conflict_columns: []
+  id: orders_to_orders
+  lookups: []
+  mappings:
+  - approval:
+      acknowledged_issue_codes: []
+      approved_hash: 7639bb1862656ec8e983407df7b443496b82cd2eda13d4e0bdfeaaa1ea0ab2e5
+      decided_at: '2026-07-28T11:19:29.351965Z'
+      reviewer: example-reviewer@local
+      status: approved
+    error_policy: abort
+    evidence:
+    - name_similarity=1.000
+    - type_compatibility=1.000
+    - candidate_score=1.000
+    id: map_d7cf9d60888a
+    issue_codes: []
+    null_policy: error
+    risk: LOW
+    target: id
+    target_type: bigint
+    transform:
+      kind: copy
+      source: id
+  - approval:
+      acknowledged_issue_codes: []
+      approved_hash: 1bad147403bf22a2a987144788a8833480b7d2f7ca18300d452d6244b09f1f10
+      decided_at: '2026-07-28T11:19:29.351965Z'
+      reviewer: example-reviewer@local
+      status: approved
+    error_policy: abort
+    evidence:
+    - name_similarity=1.000
+    - type_compatibility=1.000
+    - candidate_score=1.000
+    id: map_97a4703108c2
+    issue_codes: []
+    null_policy: error
+    risk: LOW
+    target: customer_id
+    target_type: bigint
+    transform:
+      kind: copy
+      source: customer_id
+  - approval:
+      acknowledged_issue_codes: []
+      approved_hash: 03c575ff97d54b24e0f0ff1754dca9cfe4097097e6f1eea2dc7d12564c1c6aab
+      decided_at: '2026-07-28T11:19:29.352966Z'
+      reviewer: example-reviewer@local
+      status: approved
+    error_policy: abort
+    evidence:
+    - name_similarity=0.667
+    - type_compatibility=0.800
+    - candidate_score=0.707
+    id: map_a163cd85c40c
+    issue_codes:
+    - UNIT_SCALE_REVIEW
+    null_policy: error
+    risk: MEDIUM
+    target: amount_cents
+    target_type: bigint
+    transform:
+      factor: '100'
+      kind: scale_round
+      rounding: HALF_UP
+      scale: 0
+      source: total
+  - approval:
+      acknowledged_issue_codes: []
+      approved_hash: 3d50d8c328651d5c6d48346a9c0ee30fe0a1ef082bbd8c5ec753276a0631f0ca
+      decided_at: '2026-07-28T11:19:29.352966Z'
+      reviewer: example-reviewer@local
+      status: approved
+    error_policy: abort
+    evidence:
+    - name_similarity=1.000
+    - type_compatibility=1.000
+    - candidate_score=1.000
+    id: map_64fbd0ae0376
+    issue_codes: []
+    null_policy: error
+    risk: LOW
+    target: status
+    target_type: text
+    transform:
+      kind: copy
+      source: status
+  - approval:
+      acknowledged_issue_codes: []
+      approved_hash: 7a4f69e159b429bf5802f834dfd8d0712132e8750593860059c5c114292026d7
+      decided_at: '2026-07-28T11:19:29.352966Z'
+      reviewer: example-reviewer@local
+      status: approved
+    error_policy: abort
+    evidence:
+    - name_similarity=1.000
+    - type_compatibility=1.000
+    - candidate_score=1.000
+    id: map_e496e8602e7c
+    issue_codes: []
+    null_policy: error
+    risk: LOW
+    target: created_at
+    target_type: timestamp without time zone
+    transform:
+      kind: copy
+      source: created_at
+  row_identity:
+  - id
+  source_column_types:
+    created_at: timestamp without time zone
+    customer_id: bigint
+    id: bigint
+    status: text
+    total: numeric(12, 2)
+  source_columns:
+  - id
+  - customer_id
+  - total
+  - status
+  - created_at
+  source_table: legacy.orders
+  target_owned: true
+  target_table: public.orders
+  validations:
+  - absolute_tolerance: 0.0
+    columns: []
+    id: orders_to_orders_row_count
+    kind: row_count
+    referred_columns: []
+    relative_tolerance: 0.0
+    required: true
+    target: public.orders
+  - absolute_tolerance: 0.0
+    columns:
+    - id
+    id: orders_to_orders_id_not_null
+    kind: not_null
+    referred_columns: []
+    relative_tolerance: 0.0
+    required: true
+    target: public.orders
+  - absolute_tolerance: 0.0
+    columns:
+    - customer_id
+    id: orders_to_orders_customer_id_not_null
+    kind: not_null
+    referred_columns: []
+    relative_tolerance: 0.0
+    required: true
+    target: public.orders
+  - absolute_tolerance: 0.0
+    aggregate: sum
+    columns:
+    - amount_cents
+    id: orders_to_orders_amount_cents_sum
+    kind: aggregate_compare
+    referred_columns: []
+    relative_tolerance: 0.0
+    required: true
+    source_expression: total * 100
+    target: public.orders
+  - absolute_tolerance: 0.0
+    columns:
+    - amount_cents
+    id: orders_to_orders_amount_cents_not_null
+    kind: not_null
+    referred_columns: []
+    relative_tolerance: 0.0
+    required: true
+    target: public.orders
+  - absolute_tolerance: 0.0
+    columns:
+    - status
+    id: orders_to_orders_status_not_null
+    kind: not_null
+    referred_columns: []
+    relative_tolerance: 0.0
+    required: true
+    target: public.orders
+  - absolute_tolerance: 0.0
+    columns:
+    - created_at
+    id: orders_to_orders_created_at_not_null
+    kind: not_null
+    referred_columns: []
+    relative_tolerance: 0.0
+    required: true
+    target: public.orders
+  write_policy: insert_only
+kind: MigrationPlan
+metadata:
+  compiler_version: 0.1.0
+  created_at: '2026-07-28T11:19:26.302337Z'
+  id: ecommerce-example
+  name: E-commerce amount migration
+release_acknowledgements: []
+risks: []
+source_fingerprint: 8571edcd683e36b2ef0e8b4c44b9747602897ae55b6708858ad12d5ec2c534b3
+source_kind: ddl
+source_options: {}
+source_schema: legacy
+target_fingerprint: 0d7741986d941b9250c7c4dcf3e15da49f8d1c55ce66bee7c2704f6b21bd7da0
+target_postgres_major: 17
+target_schema: public

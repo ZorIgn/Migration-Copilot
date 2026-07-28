@@ -37,13 +37,21 @@ def _encoding(path: Path, configured: str | None) -> str:
     if configured:
         return configured
     best = from_path(path).best()
-    return best.encoding if best and best.encoding else "utf-8"
+    detected = best.encoding if best and best.encoding else "utf-8"
+    if detected.lower().replace("_", "-") in {"ascii", "us-ascii"}:
+        return "utf-8"
+    return detected
 
 
-def _dialect(path: Path, encoding: str, options: CSVOptions) -> csv.Dialect:
+def _dialect(
+    path: Path,
+    encoding: str,
+    options: CSVOptions,
+) -> csv.Dialect | type[csv.Dialect]:
     with path.open("r", encoding=encoding, errors="strict", newline="") as stream:
         sample = stream.read(64 * 1024)
     if options.delimiter:
+
         class ConfiguredDialect(csv.excel):
             delimiter = options.delimiter
             quotechar = options.quotechar
@@ -80,7 +88,7 @@ def _is_pii(name: str) -> bool:
     return bool(
         re.search(
             r"(email|e_mail|phone|mobile|ssn|passport|id_card|national_id|address|"
-            r"first_name|last_name|full_name|姓名|电话|邮箱|身份证|地址)",
+            r"first_name|last_name|full_name)",
             name,
             re.I,
         )
@@ -146,6 +154,13 @@ def inspect_csv(path: Path, options: CSVOptions | None = None) -> SchemaIR:
             )
         ],
         input_fingerprint=sha256_file(path),
+        source_options={
+            "encoding": encoding,
+            "delimiter": dialect.delimiter,
+            "quotechar": dialect.quotechar,
+            "escapechar": dialect.escapechar,
+            "null_tokens": list(options.null_tokens),
+        },
     )
 
 
@@ -217,4 +232,3 @@ def profile_csv(path: Path, schema: SchemaIR, options: CSVOptions | None = None)
         columns=profiles,
         warnings=[f"{bad_rows} malformed rows were excluded"] if bad_rows else [],
     )
-

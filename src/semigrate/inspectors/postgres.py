@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal, cast
+
 from sqlalchemy import create_engine, inspect, text
 
 from semigrate.models import (
@@ -116,9 +118,9 @@ def inspect_postgresql(dsn: str, *, schemas: list[str] | None = None) -> SchemaI
                             columns=columns,
                             constraints=constraints,
                             foreign_keys=foreign_keys,
-                            comment=inspector.get_table_comment(
-                                table_name, schema=schema_name
-                            ).get("text"),
+                            comment=inspector.get_table_comment(table_name, schema=schema_name).get(
+                                "text"
+                            ),
                         )
                     )
             transaction.rollback()
@@ -129,7 +131,7 @@ def inspect_postgresql(dsn: str, *, schemas: list[str] | None = None) -> SchemaI
     return SchemaIR(
         source_kind="postgresql",
         catalog=settings[0],
-        postgres_major=int(str(settings[1])[:2]),
+        postgres_major=cast(Literal[16, 17, 18], int(str(settings[1])[:2])),
         encoding=settings[2],
         collation=settings[3],
         ctype=settings[4],
@@ -137,4 +139,3 @@ def inspect_postgresql(dsn: str, *, schemas: list[str] | None = None) -> SchemaI
         tables=tables,
         enums=enums,
     )
-

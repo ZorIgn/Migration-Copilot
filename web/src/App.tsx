@@ -18,7 +18,10 @@ type Approval = {
 type Mapping = {
   id: string;
   target: string;
-  transform: { kind: string; source?: string; sources?: string[] };
+  target_type?: string | null;
+  transform: { kind: string; source?: string; sources?: string[]; [key: string]: unknown };
+  null_policy: string;
+  error_policy: string;
   risk: "LOW" | "MEDIUM" | "HIGH" | "BLOCKED";
   evidence: string[];
   issue_codes: string[];
@@ -92,6 +95,7 @@ export default function App() {
   const [detail, setDetail] = useState<PlanDetail | null>(null);
   const [selectedMapping, setSelectedMapping] = useState<string | null>(null);
   const [reviewer, setReviewer] = useState("local-reviewer");
+  const [transformDraft, setTransformDraft] = useState("");
   const [status, setStatus] = useState("Connecting to local review service…");
   const [error, setError] = useState<string | null>(null);
 
@@ -142,6 +146,28 @@ export default function App() {
     detail?.plan.entity_maps.find((entity) =>
       entity.mappings.some((mapping) => mapping.id === selectedMapping),
     ) ?? null;
+
+  useEffect(() => {
+    setTransformDraft(current ? JSON.stringify(current.transform, null, 2) : "");
+  }, [current]);
+
+  async function saveCurrent() {
+    if (!activeId || !current) return;
+    setStatus(`Saving ${current.id}…`);
+    try {
+      const transform = JSON.parse(transformDraft) as Mapping["transform"];
+      await api(`/api/plans/${activeId}/mappings/${current.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ mapping: { ...current, transform } }),
+      });
+      await loadDetail(activeId);
+      await loadPlans();
+      setStatus(`${current.id} saved; approval reset`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+      setStatus("Mapping update failed");
+    }
+  }
 
   async function approveCurrent() {
     if (!activeId || !current) return;
@@ -282,7 +308,16 @@ export default function App() {
               </div>
               <section className="drawer-section">
                 <h4>Proposed operation</h4>
-                <pre>{JSON.stringify(current.transform, null, 2)}</pre>
+                <textarea
+                  className="transform-editor"
+                  aria-label="Transform JSON"
+                  spellCheck={false}
+                  value={transformDraft}
+                  onChange={(event) => setTransformDraft(event.target.value)}
+                />
+                <button className="save-button" onClick={() => void saveCurrent()}>
+                  Save proposal · reset approval
+                </button>
               </section>
               <section className="drawer-section">
                 <h4>Machine evidence</h4>

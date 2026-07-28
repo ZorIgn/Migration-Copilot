@@ -9,4 +9,3 @@ __all__ = [
     "inspect_postgresql",
     "profile_csv",
 ]
-

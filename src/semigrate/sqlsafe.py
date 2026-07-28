@@ -93,4 +93,3 @@ def validate_scalar_expression(expression: str, *, allowed_columns: set[str]) ->
     if re.search(r"\b(select|insert|update|delete|create|drop|alter)\b", rendered, re.I):
         raise ValueError("Statement-level SQL is forbidden")
     return rendered
-
