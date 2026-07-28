@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
+import socket
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, NoReturn
@@ -16,6 +18,7 @@ from semigrate.bundle import (
     compile_to_directory,
     verify_bundle,
 )
+from semigrate.canonical import sha256_file
 from semigrate.compiler import compile_plan
 from semigrate.governance import approve_mapping, evaluate_gate
 from semigrate.inspectors import (
@@ -26,7 +29,14 @@ from semigrate.inspectors import (
     profile_csv,
 )
 from semigrate.matching import propose_plan
-from semigrate.models import DataSnapshotManifest, MigrationPlan, RunManifest, SchemaIR
+from semigrate.models import (
+    DatasetProfile,
+    DataSnapshotManifest,
+    MigrationPlan,
+    PlanMetadata,
+    RunManifest,
+    SchemaIR,
+)
 from semigrate.sandbox import run_ephemeral_postgres, syntax_check
 from semigrate.serialization import dump_model, load_model
 
@@ -35,6 +45,16 @@ app = typer.Typer(
     help="Compile reviewed semantic mappings into verifiable PostgreSQL bundles.",
     no_args_is_help=True,
 )
+
+
+def _safe_error(error: Exception) -> str:
+    message = str(error)
+    message = re.sub(
+        r"(?i)(postgres(?:ql)?(?:\+psycopg)?://[^\s:/]+:)[^@\s]+@",
+        r"\1***@",
+        message,
+    )
+    return re.sub(r"(?i)(password\s*=\s*)[^\s]+", r"\1***", message)
 
 
 def _fail(message: str, code: int = 2) -> NoReturn:
@@ -48,6 +68,10 @@ def init(
     root: Annotated[Path, typer.Option("--root")] = Path("."),
 ) -> None:
     """Initialize local state and a Git-native migration directory."""
+    try:
+        PlanMetadata(id=name, name=name)
+    except Exception as exc:
+        _fail(f"Invalid project identifier: {_safe_error(exc)}", 2)
     root = root.resolve()
     (root / ".semigrate" / "artifacts").mkdir(parents=True, exist_ok=True)
     (root / "semantic-migrations" / name).mkdir(parents=True, exist_ok=True)
@@ -91,7 +115,7 @@ def inspect_command(
             return
         dump_model(output, result)
     except Exception as exc:
-        _fail(f"Inspection failed: {exc}", 2)
+        _fail(f"Inspection failed: {_safe_error(exc)}", 2)
     typer.echo(f"{output}  sha256:{result.fingerprint}")
     if result.blocked_objects:
         typer.secho(
@@ -118,7 +142,7 @@ def profile(
         )
         dump_model(output, result)
     except Exception as exc:
-        _fail(f"Profile failed: {exc}", 2)
+        _fail(f"Profile failed: {_safe_error(exc)}", 2)
     typer.echo(f"{output}  sha256:{result.fingerprint}")
 
 
@@ -131,25 +155,30 @@ def plan_command(
     name: Annotated[str | None, typer.Option("--name")] = None,
     target_postgres_major: Annotated[int | None, typer.Option("--target-postgres-major")] = None,
     allowed_reject_count: Annotated[int, typer.Option("--allowed-reject-count")] = 0,
+    profile_path: Annotated[Path | None, typer.Option("--profile")] = None,
 ) -> None:
     """Generate deterministic, unapproved mapping candidates."""
     try:
         source = load_model(source_schema, SchemaIR)
         target = load_model(target_schema, SchemaIR)
         identifier = plan_id or output.parent.name or "migration"
+        dataset_profile = (
+            load_model(profile_path, DatasetProfile) if profile_path is not None else None
+        )
         result = propose_plan(
             source,
             target,
             plan_id=identifier,
             name=name,
             target_postgres_major=target_postgres_major,
+            profile=dataset_profile,
         )
         if allowed_reject_count < 0:
             _fail("--allowed-reject-count cannot be negative", 2)
         result.allowed_reject_count = allowed_reject_count
         dump_model(output, result)
     except Exception as exc:
-        _fail(f"Plan generation failed: {exc}", 2)
+        _fail(f"Plan generation failed: {_safe_error(exc)}", 2)
     mapping_count = sum(len(entity.mappings) for entity in result.entity_maps)
     typer.echo(f"{output}: {mapping_count} proposed mappings; fingerprint={result.fingerprint}")
 
@@ -197,7 +226,7 @@ def approve(
             )
         dump_model(plan_path, plan)
     except Exception as exc:
-        _fail(f"Approval failed: {exc}", 3)
+        _fail(f"Approval failed: {_safe_error(exc)}", 3)
     typer.secho(f"Approved {len(ids)} mapping(s)", fg=typer.colors.GREEN)
 
 
@@ -211,7 +240,7 @@ def compile(
         plan = load_model(plan_path, MigrationPlan)
         files = compile_to_directory(plan, output)
     except Exception as exc:
-        _fail(f"Compilation failed: {exc}", 4)
+        _fail(f"Compilation failed: {_safe_error(exc)}", 4)
     typer.echo("\n".join(str(path) for path in files))
 
 
@@ -224,6 +253,7 @@ def test_command(
     run_report: Annotated[Path | None, typer.Option("--run-report")] = None,
 ) -> None:
     """Validate SQL syntax, and optionally run inside ephemeral PostgreSQL."""
+    started_at = datetime.now(UTC)
     try:
         plan = load_model(plan_path, MigrationPlan)
         compiled = compile_plan(plan)
@@ -248,6 +278,7 @@ def test_command(
             status = "passed"
         report = RunManifest(
             run_id=uuid4().hex,
+            source_input_sha256=plan.source_input_sha256,
             plan_fingerprint=plan.fingerprint,
             compiler_version=plan.metadata.compiler_version,
             target_postgres_major=plan.target_postgres_major,
@@ -259,7 +290,7 @@ def test_command(
                 profile_fingerprint=plan.profile_fingerprint,
                 coverage=plan.coverage,
             ),
-            started_at=datetime.now(UTC),
+            started_at=started_at,
             completed_at=datetime.now(UTC),
             diagnostics=diagnostics,
         )
@@ -270,7 +301,7 @@ def test_command(
     except typer.Exit:
         raise
     except Exception as exc:
-        _fail(f"Test failed: {exc}", 4)
+        _fail(f"Test failed: {_safe_error(exc)}", 4)
     typer.secho("SQL validation passed", fg=typer.colors.GREEN)
 
 
@@ -295,8 +326,31 @@ def bundle(
             allow_sample_release=allow_sample_release,
         )
     except Exception as exc:
-        _fail(f"Bundle failed: {exc}", 3)
+        _fail(f"Bundle failed: {_safe_error(exc)}", 3)
     typer.echo(json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False, indent=2))
+
+
+@app.command("verify-input")
+def verify_input(
+    plan_path: Annotated[Path, typer.Argument()],
+    source_path: Annotated[Path, typer.Argument()],
+) -> None:
+    """Verify that a CSV input is the exact byte sequence bound to the plan."""
+    try:
+        plan = load_model(plan_path, MigrationPlan)
+        if plan.source_kind != "csv" or plan.source_input_sha256 is None:
+            _fail("verify-input is only available for checksum-bound CSV plans", 2)
+        actual = sha256_file(source_path)
+        if not secrets.compare_digest(actual, plan.source_input_sha256):
+            _fail(
+                f"Input drift: expected {plan.source_input_sha256}, got {actual}",
+                6,
+            )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail(f"Input verification failed: {_safe_error(exc)}", 6)
+    typer.secho("Input checksum verified", fg=typer.colors.GREEN)
 
 
 @app.command()
@@ -305,7 +359,7 @@ def verify(directory: Annotated[Path, typer.Argument()]) -> None:
     try:
         failures = verify_bundle(directory)
     except Exception as exc:
-        _fail(f"Verification failed: {exc}", 6)
+        _fail(f"Verification failed: {_safe_error(exc)}", 6)
     if failures:
         _fail("\n".join(failures), 6)
     typer.secho("Bundle verified", fg=typer.colors.GREEN)
@@ -332,13 +386,17 @@ def gate(
 def review(
     root: Annotated[Path, typer.Option("--root")] = Path("."),
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
-    port: Annotated[int, typer.Option("--port")] = 8765,
+    port: Annotated[int, typer.Option("--port")] = 0,
 ) -> None:
     """Run the token-protected local review API and web workbench."""
     if host not in {"127.0.0.1", "localhost"}:
         _fail("v1 only binds the review server to loopback", 7)
     import uvicorn
 
+    if port == 0:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = int(probe.getsockname()[1])
     token = secrets.token_urlsafe(32)
     local_app = create_app(
         root.resolve(),

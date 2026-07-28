@@ -8,8 +8,8 @@ entity_maps:
   mappings:
   - approval:
       acknowledged_issue_codes: []
-      approved_hash: 7639bb1862656ec8e983407df7b443496b82cd2eda13d4e0bdfeaaa1ea0ab2e5
-      decided_at: '2026-07-28T11:19:29.351965Z'
+      approved_hash: 23e24fe63cb93ff1eef3bb345d22d07a9266601e80402d16e5cbf3441bb88937
+      decided_at: '2026-07-28T15:10:55.060469Z'
       reviewer: example-reviewer@local
       status: approved
     error_policy: abort
@@ -28,8 +28,8 @@ entity_maps:
       source: id
   - approval:
       acknowledged_issue_codes: []
-      approved_hash: 1bad147403bf22a2a987144788a8833480b7d2f7ca18300d452d6244b09f1f10
-      decided_at: '2026-07-28T11:19:29.351965Z'
+      approved_hash: f66c1c2231221a71e77c8454ba45f3be813bab4d6d5642bc76ccbb85669920e2
+      decided_at: '2026-07-28T15:10:55.060469Z'
       reviewer: example-reviewer@local
       status: approved
     error_policy: abort
@@ -47,9 +47,10 @@ entity_maps:
       kind: copy
       source: customer_id
   - approval:
-      acknowledged_issue_codes: []
-      approved_hash: 03c575ff97d54b24e0f0ff1754dca9cfe4097097e6f1eea2dc7d12564c1c6aab
-      decided_at: '2026-07-28T11:19:29.352966Z'
+      acknowledged_issue_codes:
+      - UNIT_SCALE_REVIEW
+      approved_hash: 4d1e085ce7a24d619f3204658229a6deda6a457aff595eab14da289251d7c5a6
+      decided_at: '2026-07-28T15:10:55.060469Z'
       reviewer: example-reviewer@local
       status: approved
     error_policy: abort
@@ -72,8 +73,8 @@ entity_maps:
       source: total
   - approval:
       acknowledged_issue_codes: []
-      approved_hash: 3d50d8c328651d5c6d48346a9c0ee30fe0a1ef082bbd8c5ec753276a0631f0ca
-      decided_at: '2026-07-28T11:19:29.352966Z'
+      approved_hash: 80a60411604485c37a9dab0b9308aaebfe3aa0e4748a18984afb634228a81f05
+      decided_at: '2026-07-28T15:10:55.061472Z'
       reviewer: example-reviewer@local
       status: approved
     error_policy: abort
@@ -92,8 +93,8 @@ entity_maps:
       source: status
   - approval:
       acknowledged_issue_codes: []
-      approved_hash: 7a4f69e159b429bf5802f834dfd8d0712132e8750593860059c5c114292026d7
-      decided_at: '2026-07-28T11:19:29.352966Z'
+      approved_hash: 0e80f586bd1026b623f50de410ed6a0ecb347163d2698329a04bdb087d368f63
+      decided_at: '2026-07-28T15:10:55.061472Z'
       reviewer: example-reviewer@local
       status: approved
     error_policy: abort
@@ -125,6 +126,8 @@ entity_maps:
   - status
   - created_at
   source_table: legacy.orders
+  target_identity:
+  - id
   target_owned: true
   target_table: public.orders
   validations:
@@ -132,6 +135,7 @@ entity_maps:
     columns: []
     id: orders_to_orders_row_count
     kind: row_count
+    mapping_ids: []
     referred_columns: []
     relative_tolerance: 0.0
     required: true
@@ -141,6 +145,7 @@ entity_maps:
     - id
     id: orders_to_orders_id_not_null
     kind: not_null
+    mapping_ids: []
     referred_columns: []
     relative_tolerance: 0.0
     required: true
@@ -150,6 +155,7 @@ entity_maps:
     - customer_id
     id: orders_to_orders_customer_id_not_null
     kind: not_null
+    mapping_ids: []
     referred_columns: []
     relative_tolerance: 0.0
     required: true
@@ -160,6 +166,8 @@ entity_maps:
     - amount_cents
     id: orders_to_orders_amount_cents_sum
     kind: aggregate_compare
+    mapping_ids:
+    - map_a163cd85c40c
     referred_columns: []
     relative_tolerance: 0.0
     required: true
@@ -170,6 +178,7 @@ entity_maps:
     - amount_cents
     id: orders_to_orders_amount_cents_not_null
     kind: not_null
+    mapping_ids: []
     referred_columns: []
     relative_tolerance: 0.0
     required: true
@@ -179,6 +188,7 @@ entity_maps:
     - status
     id: orders_to_orders_status_not_null
     kind: not_null
+    mapping_ids: []
     referred_columns: []
     relative_tolerance: 0.0
     required: true
@@ -188,6 +198,7 @@ entity_maps:
     - created_at
     id: orders_to_orders_created_at_not_null
     kind: not_null
+    mapping_ids: []
     referred_columns: []
     relative_tolerance: 0.0
     required: true
@@ -195,13 +206,14 @@ entity_maps:
   write_policy: insert_only
 kind: MigrationPlan
 metadata:
-  compiler_version: 0.1.0
-  created_at: '2026-07-28T11:19:26.302337Z'
+  compiler_version: 0.2.0
+  created_at: '2026-07-28T15:10:52.863857Z'
   id: ecommerce-example
   name: E-commerce amount migration
 release_acknowledgements: []
 risks: []
 source_fingerprint: 8571edcd683e36b2ef0e8b4c44b9747602897ae55b6708858ad12d5ec2c534b3
+source_input_sha256: 6b45ffaa3f9165c0766c102d18b466ddec7647ba8a6a7502bb0f8d92bcb9aa7d
 source_kind: ddl
 source_options: {}
 source_schema: legacy

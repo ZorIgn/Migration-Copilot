@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import html
 import json
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -12,7 +14,7 @@ from semigrate.canonical import sha256_file
 from semigrate.compiler import CompiledMigration, compile_plan
 from semigrate.governance import evaluate_gate
 from semigrate.models import BundleFile, BundleManifest, MigrationPlan, RunManifest
-from semigrate.serialization import dump_model
+from semigrate.serialization import dump_model, load_model
 
 DETERMINISTIC_FILES = {
     "migration.yaml",
@@ -24,6 +26,7 @@ DETERMINISTIC_FILES = {
     "rollback.sql",
     "rollback.md",
     "risk-report.json",
+    "risk-report.html",
     "profile-summary.json",
     "manifest.json",
     "execution.md",
@@ -48,6 +51,8 @@ def _write_compiled(directory: Path, compiled: CompiledMigration) -> None:
 
 
 def compile_to_directory(plan: MigrationPlan, output: Path) -> list[Path]:
+    if output.exists() and any(output.iterdir()):
+        raise FileExistsError(f"Refusing to mix compiled output with existing files in {output}")
     output.mkdir(parents=True, exist_ok=True)
     compiled = compile_plan(plan)
     _write_compiled(output, compiled)
@@ -88,9 +93,11 @@ def _risk_html(report: dict[str, object]) -> str:
         row = mapping
         rows.append(
             "<tr>"
-            f"<td>{row['mapping_id']}</td><td>{row['target']}</td>"
-            f"<td>{row['transform']}</td><td>{row['risk']}</td>"
-            f"<td>{row['approval']}</td>"
+            f"<td>{html.escape(str(row['mapping_id']))}</td>"
+            f"<td>{html.escape(str(row['target']))}</td>"
+            f"<td>{html.escape(str(row['transform']))}</td>"
+            f"<td>{html.escape(str(row['risk']))}</td>"
+            f"<td>{html.escape(str(row['approval']))}</td>"
             "</tr>"
         )
     return (
@@ -100,8 +107,8 @@ def _risk_html(report: dict[str, object]) -> str:
         "table{border-collapse:collapse;width:100%}th,td{padding:.6rem;"
         "border-bottom:1px solid #c9c3b5;text-align:left}th{font-size:.75rem;"
         "text-transform:uppercase}</style><body>"
-        f"<h1>{report['plan_id']}</h1><p>Fingerprint: <code>"
-        f"{report['plan_fingerprint']}</code></p>"
+        f"<h1>{html.escape(str(report['plan_id']))}</h1><p>Fingerprint: <code>"
+        f"{html.escape(str(report['plan_fingerprint']))}</code></p>"
         "<table><thead><tr><th>Mapping</th><th>Target</th><th>Transform</th>"
         "<th>Risk</th><th>Approval</th></tr></thead><tbody>"
         + "".join(rows)
@@ -162,6 +169,7 @@ def build_bundle(
         manifest = BundleManifest(
             plan_id=plan.metadata.id,
             plan_fingerprint=plan.fingerprint,
+            source_input_sha256=plan.source_input_sha256,
             compiler_version=__version__,
             target_postgres_major=plan.target_postgres_major,
             coverage=plan.coverage,
@@ -191,28 +199,91 @@ def build_bundle(
 
 def verify_bundle(directory: Path) -> list[str]:
     checksum_path = directory / "checksums.sha256"
+    if not directory.is_dir():
+        raise ValueError(f"Bundle directory does not exist: {directory}")
     if not checksum_path.is_file():
         raise ValueError("checksums.sha256 is missing")
     failures: list[str] = []
     expected_names: set[str] = set()
+    expected_hashes: dict[str, str] = {}
     for line in checksum_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         expected, separator, name = line.partition("  ")
-        if not separator or "/" in name or "\\" in name or name in {".", ".."}:
+        malformed = (
+            not separator
+            or not re.fullmatch(r"[0-9a-f]{64}", expected)
+            or "/" in name
+            or "\\" in name
+            or name in {".", ".."}
+            or name in expected_names
+        )
+        if malformed:
             failures.append(f"Malformed checksum entry: {line}")
             continue
         expected_names.add(name)
-        path = directory / name
-        if not path.is_file():
+        expected_hashes[name] = expected
+        candidate = directory / name
+        if not candidate.is_file():
             failures.append(f"Missing {name}")
-        elif sha256_file(path) != expected:
+        elif sha256_file(candidate) != expected:
             failures.append(f"Checksum mismatch: {name}")
+
+    base_required = {
+        "migration.yaml",
+        "preflight.sql",
+        "staging.sql",
+        "load-template.psql",
+        "migration.sql",
+        "validation.sql",
+        "risk-report.json",
+        "risk-report.html",
+        "profile-summary.json",
+        "run-report.json",
+        "manifest.json",
+        "execution.md",
+    }
+    missing_required = base_required - expected_names
+    failures.extend(
+        f"Required bundle file is untracked: {name}" for name in sorted(missing_required)
+    )
+    rollback_files = expected_names & {"rollback.sql", "rollback.md"}
+    if len(rollback_files) != 1:
+        failures.append("Bundle must track exactly one of rollback.sql or rollback.md")
+
     actual_names = {
-        path.name
-        for path in directory.iterdir()
-        if path.is_file() and path.name != "checksums.sha256"
+        candidate.name
+        for candidate in directory.iterdir()
+        if candidate.is_file() and candidate.name != "checksums.sha256"
     }
     for unexpected in sorted(actual_names - expected_names):
         failures.append(f"Untracked file: {unexpected}")
+
+    manifest_path = directory / "manifest.json"
+    plan_path = directory / "migration.yaml"
+    if manifest_path.is_file():
+        try:
+            manifest = load_model(manifest_path, BundleManifest)
+        except Exception as exc:
+            failures.append(f"Invalid manifest.json: {exc}")
+        else:
+            listed = {item.path: item.sha256 for item in manifest.files}
+            manifest_expected = expected_names - {"manifest.json"}
+            if set(listed) != manifest_expected:
+                failures.append("manifest.json file set does not match checksums.sha256")
+            for name, digest in listed.items():
+                if expected_hashes.get(name) != digest:
+                    failures.append(f"Manifest checksum mismatch: {name}")
+            if plan_path.is_file():
+                try:
+                    plan = load_model(plan_path, MigrationPlan)
+                except Exception as exc:
+                    failures.append(f"Invalid migration.yaml: {exc}")
+                else:
+                    if manifest.plan_id != plan.metadata.id:
+                        failures.append("Manifest plan_id does not match migration.yaml")
+                    if manifest.plan_fingerprint != plan.fingerprint:
+                        failures.append("Manifest plan fingerprint does not match migration.yaml")
+                    if manifest.source_input_sha256 != plan.source_input_sha256:
+                        failures.append("Manifest input checksum does not match migration.yaml")
     return failures

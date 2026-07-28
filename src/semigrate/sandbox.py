@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import sqlglot
 
+from semigrate.canonical import sha256_file
 from semigrate.compiler import CompiledMigration
 from semigrate.models import MigrationPlan
 from semigrate.sqlsafe import qualified_name, quote_identifier, sql_literal
@@ -14,6 +15,7 @@ from semigrate.sqlsafe import qualified_name, quote_identifier, sql_literal
 @dataclass
 class SandboxResult:
     passed: bool
+    rollback_verified: bool = False
     validation_results: list[tuple[str, int]] = field(default_factory=list)
     diagnostics: list[str] = field(default_factory=list)
 
@@ -42,11 +44,19 @@ def run_ephemeral_postgres(
     """Execute only inside a container created by this function."""
     try:
         import psycopg
-        from testcontainers.postgres import PostgresContainer
+        from testcontainers.community.postgres import PostgresContainer
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError("Install semigrate[sandbox] to run Docker validation") from exc
 
     result = SandboxResult(passed=False)
+    if plan is not None and plan.source_kind == "csv":
+        if csv_path is None:
+            raise ValueError("CSV sandbox runs require csv_path")
+        actual = sha256_file(csv_path)
+        if plan.source_input_sha256 != actual:
+            raise ValueError(
+                "CSV input checksum does not match the file bound to the migration plan"
+            )
     image = f"postgres:{postgres_major}-alpine"
     with PostgresContainer(image) as container:
         dsn = container.get_connection_url()
@@ -55,6 +65,14 @@ def run_ephemeral_postgres(
         with psycopg.connect(dsn, autocommit=True) as raw_connection:
             connection = cast(Any, raw_connection)
             connection.execute(setup_sql)
+            initial_target_counts: dict[str, int] = {}
+            if plan is not None:
+                for entity in plan.entity_maps:
+                    table_name = entity.target_table.rpartition(".")[2]
+                    target_table = qualified_name(plan.target_schema, table_name)
+                    initial_target_counts[entity.target_table] = int(
+                        connection.execute(f"SELECT count(*) FROM {target_table}").fetchone()[0]
+                    )
             connection.execute(compiled.preflight_sql)
             if compiled.staging_sql and "No staging" not in compiled.staging_sql:
                 connection.execute(compiled.staging_sql)
@@ -84,20 +102,36 @@ def run_ephemeral_postgres(
                         while chunk := stream.read(1024 * 1024):
                             copy.write(chunk)
             connection.execute(compiled.migration_sql)
-            validation_sql = compiled.validation_sql.replace("COMMIT;", "")
-            statements = [
-                statement.strip()
-                for statement in sqlglot.transpile(
-                    validation_sql, read="postgres", write="postgres", pretty=False
+            try:
+                cursor = connection.execute(compiled.validation_sql)
+                while True:
+                    if cursor.description:
+                        for row in cursor.fetchall():
+                            if len(row) >= 2 and isinstance(row[0], str):
+                                result.validation_results.append((row[0], int(row[1])))
+                    if not cursor.nextset():
+                        break
+            except Exception as exc:
+                connection.execute("ROLLBACK")
+                restored = True
+                if plan is not None:
+                    for entity in plan.entity_maps:
+                        table_name = entity.target_table.rpartition(".")[2]
+                        target_table = qualified_name(plan.target_schema, table_name)
+                        current = int(
+                            connection.execute(f"SELECT count(*) FROM {target_table}").fetchone()[0]
+                        )
+                        restored = (
+                            restored and current == initial_target_counts[entity.target_table]
+                        )
+                result.rollback_verified = restored
+                result.diagnostics.append(f"Validation transaction rolled back: {exc}")
+                result.diagnostics.append(
+                    "Rollback verification passed"
+                    if restored
+                    else "Rollback verification FAILED: target row counts changed"
                 )
-                if statement.strip()
-            ]
-            for statement in statements:
-                cursor = connection.execute(statement)
-                if cursor.description:
-                    for validation_id, violations in cursor.fetchall():
-                        result.validation_results.append((str(validation_id), int(violations)))
-            connection.execute("COMMIT")
+                return result
     failed = [item for item in result.validation_results if item[1] != 0]
     result.passed = not failed
     if failed:

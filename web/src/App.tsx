@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { canApprove, gateLabel, sourceLabel } from "./domain";
 
 type PlanSummary = {
   id: string;
@@ -33,6 +34,7 @@ type EntityMap = {
   source_table: string;
   target_table: string;
   row_identity: string[];
+  target_identity: string[];
   mappings: Mapping[];
   validations: Array<{ id: string; kind: string; target: string }>;
 };
@@ -83,12 +85,6 @@ function RiskMark({ risk }: { risk: Mapping["risk"] }) {
   return <span className={`risk-mark risk-${risk.toLowerCase()}`}>{risk}</span>;
 }
 
-function sourceLabel(mapping: Mapping): string {
-  if (mapping.transform.source) return mapping.transform.source;
-  if (mapping.transform.sources) return mapping.transform.sources.join(" + ");
-  return mapping.transform.kind === "constant" ? "constant" : "expression";
-}
-
 export default function App() {
   const [plans, setPlans] = useState<PlanSummary[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -96,6 +92,7 @@ export default function App() {
   const [selectedMapping, setSelectedMapping] = useState<string | null>(null);
   const [reviewer, setReviewer] = useState("local-reviewer");
   const [transformDraft, setTransformDraft] = useState("");
+  const [compiledFiles, setCompiledFiles] = useState<string[]>([]);
   const [status, setStatus] = useState("Connecting to local review service…");
   const [error, setError] = useState<string | null>(null);
 
@@ -169,6 +166,22 @@ export default function App() {
     }
   }
 
+  async function compileCurrent() {
+    if (!activeId || !detail?.gate.allowed) return;
+    setStatus(`Compiling ${activeId}…`);
+    try {
+      const result = await api<{ files: string[] }>(`/api/plans/${activeId}/compile`, {
+        method: "POST",
+      });
+      setCompiledFiles(result.files);
+      setError(null);
+      setStatus(`${result.files.length} deterministic artifacts compiled`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+      setStatus("Compilation failed");
+    }
+  }
+
   async function approveCurrent() {
     if (!activeId || !current) return;
     setStatus(`Binding approval for ${current.id}…`);
@@ -229,7 +242,7 @@ export default function App() {
                   <small>{plan.mapping_count} mappings · {plan.coverage}</small>
                 </span>
                 <span className={plan.gate_allowed ? "gate-pass" : "gate-stop"}>
-                  {plan.gate_allowed ? "READY" : `${plan.blocked_count} BLOCK`}
+                  {gateLabel(plan.gate_allowed, plan.blocked_count)}
                 </span>
               </button>
             ))}
@@ -258,12 +271,36 @@ export default function App() {
               <h2>{detail?.plan.metadata.name ?? "Choose a plan"}</h2>
             </div>
             {detail && (
-              <div className={`gate-seal ${detail.gate.allowed ? "is-pass" : "is-stop"}`}>
-                <span>{detail.gate.allowed ? "ALLOW" : "HOLD"}</span>
-                <small>{detail.gate.errors.length} gate findings</small>
+              <div className="release-actions">
+                <div className={`gate-seal ${detail.gate.allowed ? "is-pass" : "is-stop"}`}>
+                  <span>{detail.gate.allowed ? "ALLOW" : "HOLD"}</span>
+                  <small>{detail.gate.errors.length} gate findings</small>
+                </div>
+                <button
+                  className="compile-button"
+                  disabled={!detail.gate.allowed}
+                  onClick={() => void compileCurrent()}
+                >
+                  Compile reviewed plan
+                </button>
               </div>
             )}
           </div>
+
+          {detail && detail.gate.errors.length > 0 && (
+            <section className="gate-findings" aria-label="Release gate findings">
+              <p className="eyebrow">Release gate findings</p>
+              <ol>
+                {detail.gate.errors.map((finding) => <li key={finding}>{finding}</li>)}
+              </ol>
+            </section>
+          )}
+          {compiledFiles.length > 0 && (
+            <section className="compiled-result" aria-live="polite">
+              <strong>Compiled locally.</strong>
+              <span>{compiledFiles.length} files are ready under .semigrate/artifacts.</span>
+            </section>
+          )}
 
           {detail?.plan.entity_maps.map((entity) => (
             <section className="entity-section" key={entity.id}>
@@ -271,7 +308,10 @@ export default function App() {
                 <span>{entity.source_table}</span>
                 <span className="route-line" aria-hidden="true">→</span>
                 <span>{entity.target_table}</span>
-                <small>identity: {entity.row_identity.join(", ") || "BLOCKED"}</small>
+                <small>
+                  source key: {entity.row_identity.join(", ") || "BLOCKED"}
+                  {" · "}target key: {entity.target_identity.join(", ") || "none"}
+                </small>
               </header>
               <div className="mapping-table" role="table" aria-label={entity.id}>
                 <div className="mapping-row table-header" role="row">
@@ -349,7 +389,7 @@ export default function App() {
                 <button
                   className="approve-button"
                   onClick={() => void approveCurrent()}
-                  disabled={current.approval.status === "approved" || !reviewer.trim()}
+                  disabled={!canApprove(current.approval.status, reviewer)}
                 >
                   {current.approval.status === "approved" ? "Hash-bound approval recorded" : "Approve exact proposal"}
                 </button>

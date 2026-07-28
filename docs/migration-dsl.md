@@ -9,8 +9,9 @@ kind: MigrationPlan
 metadata:
   id: orders-v2
   name: Orders v1 to v2
-  compiler_version: 0.1.0
+  compiler_version: 0.2.0
 source_fingerprint: "sha256-of-source-ir"
+source_input_sha256: null # required for CSV
 target_fingerprint: "sha256-of-target-ir"
 source_kind: ddl
 target_postgres_major: 17
@@ -23,6 +24,7 @@ entity_maps:
     source_table: legacy.orders
     target_table: public.orders
     row_identity: [id]
+    target_identity: [id]
     write_policy: insert_only
     target_owned: true
     mappings:
@@ -40,13 +42,20 @@ entity_maps:
         kind: row_count
         target: public.orders
         required: true
+        mapping_ids: []
 risks: []
 ```
 
 ## Typed transforms
 
 Supported transforms are `copy`, `cast`, `constant`, `scale_round`, `concat`,
-`split_regex`, `enum_map`, `case_when`, `parse_datetime_timezone`, `lookup`,
+`split_regex`, `enum_map`, `case_when`, `parse_datetime_timezone`, `lookup`
+
+`parse_datetime_timezone` currently accepts only UTC/GMT source and target
+timezones. Named zones are rejected with `DST_POLICY_UNRESOLVED`. A source-table
+lookup binds a 64-character SHA-256 fingerprint, declares its unique key columns,
+and receives uniqueness and coverage preflight checks.
+(source-table equality only),
 `rekey_uuidv5`, `fk_remap`, `custom_expression`, and `ignore`.
 
 Every transform declares NULL/error behavior at the mapping level. High-risk
@@ -63,4 +72,6 @@ compiler version. Editing any covered value makes the approval stale.
 
 Arbitrary validation SQL is intentionally unsupported. The DSL exposes typed
 `row_count`, `not_null`, `unique`, `foreign_key`, `enum_coverage`,
-`aggregate_compare`, `row_compare`, and `predicate` checks.
+`aggregate_compare`, and `predicate` checks. Every HIGH mapping must be named
+by at least one `aggregate_compare` or `predicate` validation through
+`mapping_ids`.

@@ -11,6 +11,11 @@ dist/
 build/
 .env
 .semigrate/
+.audit/
+.test-run/
+.pytest-api/
+.tmp-test/
+.uv-cache/
 web/node_modules/
 web/dist/
 *.tsbuildinfo

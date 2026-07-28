@@ -46,9 +46,7 @@ def test_approval_goes_stale_after_mapping_change() -> None:
 def test_risk_cannot_be_declared_below_transform_minimum() -> None:
     plan = _plan()
     mapping = plan.entity_maps[0].mappings[0]
-    mapping.transform = EnumMapTransform(
-        source="id", values={"1": "one"}, else_behavior="error"
-    )
+    mapping.transform = EnumMapTransform(source="id", values={"1": "one"}, else_behavior="error")
     mapping.risk = RiskLevel.LOW
     try:
         approve_mapping(plan, mapping.id, reviewer="reviewer@example.test")
@@ -69,6 +67,4 @@ def test_entity_validation_change_stales_every_bound_approval() -> None:
             acknowledge_issue_codes=mapping.issue_codes,
         )
     entity.validations[0].required = False
-    assert set(refresh_stale_approvals(plan)) == {
-        mapping.id for mapping in entity.mappings
-    }
+    assert set(refresh_stale_approvals(plan)) == {mapping.id for mapping in entity.mappings}

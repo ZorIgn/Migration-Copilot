@@ -186,9 +186,7 @@ def _parse_column(
         re.I | re.S,
     )
     if reference:
-        referred_schema, referred_table = _split_qualified(
-            reference.group(1), reference.group(2)
-        )
+        referred_schema, referred_table = _split_qualified(reference.group(1), reference.group(2))
         foreign_key = ForeignKeyIR(
             columns=[name],
             referred_schema=referred_schema,
@@ -272,9 +270,7 @@ def inspect_ddl(path: Path, *, postgres_major: int) -> SchemaIR:
                         )
                     )
                 continue
-            column, inline_constraints, inline_foreign_key = _parse_column(
-                item, len(columns)
-            )
+            column, inline_constraints, inline_foreign_key = _parse_column(item, len(columns))
             columns.append(column)
             constraints.extend(inline_constraints)
             if inline_foreign_key:
@@ -289,9 +285,7 @@ def inspect_ddl(path: Path, *, postgres_major: int) -> SchemaIR:
             )
         )
 
-    table_by_name = {
-        (table.schema_name, table.name): table for table in tables
-    }
+    table_by_name = {(table.schema_name, table.name): table for table in tables}
     index_pattern = re.compile(
         rf"CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?"
         rf"({IDENTIFIER})\s+ON\s+{QUALIFIED}"
