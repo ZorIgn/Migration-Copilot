@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "semigrate"
+version = "0.1.0"
+description = "Local-first semantic migration compiler for PostgreSQL and CSV"
+readme = "README.md"
+requires-python = ">=3.12"
+license = {text = "Apache-2.0"}
+authors = [{name = "ZorIgn"}]
+dependencies = [
+  "charset-normalizer>=3.4",
+  "fastapi>=0.115",
+  "openai>=1.99",
+  "polars>=1.30",
+  "psycopg[binary]>=3.2",
+  "pydantic>=2.10",
+  "PyYAML>=6.0",
+  "rapidfuzz>=3.12",
+  "sqlalchemy>=2.0",
+  "sqlglot>=26.0",
+  "typer>=0.15",
+  "uvicorn>=0.34",
+]
+
+[project.optional-dependencies]
+sandbox = ["testcontainers[postgres]>=4.10"]
+dev = [
+  "httpx>=0.28",
+  "hypothesis>=6.130",
+  "pip-audit>=2.8",
+  "playwright>=1.52",
+  "pyright>=1.1",
+  "pytest>=8.3",
+  "pytest-cov>=6.1",
+  "ruff>=0.11",
+]
+
+[project.scripts]
+semigrate = "semigrate.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+include = ["src"]
+
